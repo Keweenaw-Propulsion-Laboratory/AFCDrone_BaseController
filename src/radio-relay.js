@@ -30,6 +30,13 @@ export function encodeRadioLogControlEnvelope(values) {
   return encodeRadioPacketEnvelope(RADIO_MESSAGE_TYPES.LOG_CONTROL, message);
 }
 
+// Same 8 bytes as USB GPS_CONTROL. The GPS record itself needs no folding:
+// RF GPS carries the whole 32-byte USB DRONE_GPS record in one message.
+export function encodeRadioGpsControlEnvelope(values) {
+  const message = encodeRadioMessage(RADIO_MESSAGE_TYPES.GPS_CONTROL, values);
+  return encodeRadioPacketEnvelope(RADIO_MESSAGE_TYPES.GPS_CONTROL, message);
+}
+
 /**
  * Folds one LOG_STATUS0-2 packet into a persistent object shaped like the USB
  * LOG_STATUS record, so the log panel renders either link the same way.

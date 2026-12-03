@@ -80,6 +80,9 @@ class SerialBridge:
         # Last heartbeat request echoed to clients. Heartbeats go out 40 times
         # a second, so only a changed request is worth a row on the wire log.
         self.last_echoed_heartbeat: int | None = None
+        # Same for BASE_INDICATOR, which repeats four times a second: echo it
+        # only when its content (everything but the sequence byte) changes.
+        self.last_echoed_indicator: bytes | None = None
 
     def config_message(self, entries: dict[int, int] | None = None, reset: bool = False) -> dict[str, Any]:
         source = self.config_cache if entries is None else entries
@@ -122,6 +125,11 @@ class SerialBridge:
             if request == self.last_echoed_heartbeat:
                 return
             self.last_echoed_heartbeat = request
+        signature = framing.indicator_signature(frame)
+        if signature is not None:
+            if signature == self.last_echoed_indicator:
+                return
+            self.last_echoed_indicator = signature
         await self.broadcast_json({
             "event": "tx",
             "by": "controller" if sender is self.controller else "viewer",
@@ -402,6 +410,7 @@ class SerialBridge:
 
         self.rx.reset()
         self.last_echoed_heartbeat = None
+        self.last_echoed_indicator = None
         self.serial = connection
         self.port = port
         self.baud_rate = baud_rate
@@ -438,6 +447,7 @@ class SerialBridge:
         self.link_mode = {"mode": None, "known": False}
         self.rx.reset()
         self.last_echoed_heartbeat = None
+        self.last_echoed_indicator = None
         if was_port:
             LOG.info("Disconnected serial port %s", was_port)
         if notify:
@@ -522,8 +532,8 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
             if message.type == WSMsgType.BINARY:
                 data = bytes(message.data)
                 is_controller = bridge.controller is ws
-                if is_controller and bridge.estop_latched:
-                    continue  # E-STOP backstop: starve the watchdog
+                if is_controller and bridge.estop_latched and not framing.passes_estop_latch(data):
+                    continue  # E-STOP backstop: starve the watchdog (the LED signal still goes out)
                 if not is_controller and bridge.is_demoted(ws):
                     continue  # late heartbeats from a just-demoted pilot
                 problem = framing.check_outbound(

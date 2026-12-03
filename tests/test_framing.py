@@ -71,6 +71,36 @@ class FramingTests(unittest.TestCase):
         self.assertIsNone(f.check_outbound(build(1, f.USB_CONFIG, [1, f.CONFIG_SET, 0]), **kw))
         self.assertIsNone(f.check_outbound(build(1, f.USB_LOG_CONTROL, [f.LOG_START] + [0] * 7), **kw))
 
+    def test_base_indicator_is_controller_only(self):
+        indicator = build(1, f.USB_BASE_INDICATOR, [4, 4, 0, 0, 0, 1, 7, 0])
+        self.assertIsNone(f.check_outbound(indicator, is_controller=True, drone_mode=11))
+        self.assertIsNotNone(f.check_outbound(indicator, is_controller=False, drone_mode=4))
+
+    def test_only_base_indicator_passes_estop_latch(self):
+        self.assertTrue(f.passes_estop_latch(build(1, f.USB_BASE_INDICATOR, [0] * 8)))
+        self.assertFalse(f.passes_estop_latch(build(1, 10, [4] + [0] * 7)))       # heartbeat
+        self.assertFalse(f.passes_estop_latch(build(1, f.USB_COMMAND, [0] * 8)))
+        self.assertFalse(f.passes_estop_latch(b"\xa5\x5a junk"))
+
+    def test_indicator_signature_ignores_sequence(self):
+        a = build(1, f.USB_BASE_INDICATOR, [11, 11, 1, 4, 0, 1, 7, 0])
+        b = build(2, f.USB_BASE_INDICATOR, [11, 11, 1, 4, 0, 1, 8, 0])
+        c = build(3, f.USB_BASE_INDICATOR, [11, 11, 2, 4, 0, 1, 9, 0])
+        self.assertEqual(f.indicator_signature(a), f.indicator_signature(b))
+        self.assertNotEqual(f.indicator_signature(a), f.indicator_signature(c))
+        self.assertIsNone(f.indicator_signature(build(1, 10, [4] + [0] * 7)))
+
+    def test_gps_control_gating(self):
+        usb = build(1, f.USB_GPS_CONTROL, [1] + [0] * 7)
+        rad = radio(f.RADIO_GPS_CONTROL, [1] + [0] * 7)
+        for frame in (usb, rad):
+            for ctrl in (True, False):  # viewers may reset the start height too
+                self.assertIsNone(f.check_outbound(frame, is_controller=ctrl, drone_mode=4))
+                self.assertIsNone(f.check_outbound(frame, is_controller=ctrl, drone_mode=10))
+                self.assertIsNone(f.check_outbound(frame, is_controller=ctrl, drone_mode=None))
+                self.assertIsNotNone(f.check_outbound(frame, is_controller=ctrl, drone_mode=11))
+                self.assertIsNotNone(f.check_outbound(frame, is_controller=ctrl, drone_mode=12))
+
     def test_rx_scanner_tracks_mode_across_chunks_and_noise(self):
         telem = build(9, f.USB_TELEMETRY, [0] * 7 + [11] + [0] * 40)
         stream = b"\x00\xa5junk" + telem

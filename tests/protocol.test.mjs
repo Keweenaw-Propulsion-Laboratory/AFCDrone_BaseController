@@ -54,6 +54,27 @@ import {
   formatLogFileName,
   LOG_MARK_LABEL_MAX,
   RADIO_LOG_MARK_LABEL_MAX,
+  RADIO_MESSAGE_SIZES,
+  RADIO_MAX_MESSAGE_SIZE,
+  radioMessageSize,
+  BASE_STATUS_PAYLOAD_SIZE,
+  BASE_INDICATOR_PAYLOAD_SIZE,
+  DRONE_GPS_PAYLOAD_SIZE,
+  GPS_CONTROL_PAYLOAD_SIZE,
+  GPS_FIX_QUALITY,
+  GPS_AGE_NEVER,
+  GPS_CONTROL_ACTIONS,
+  RTK_STATES,
+  INDICATOR_SEVERITY,
+  INDICATOR_UNKNOWN_MODE,
+  RSSI_WEAK_DBM,
+  RSSI_CRITICAL_DBM,
+  rssiLevel,
+  summarizeWarnings,
+  formatFixQuality,
+  formatRtkState,
+  formatAgeMs,
+  fieldSize,
 } from '../src/protocol.js';
 import {
   encodeRadioPacketEnvelope,
@@ -61,6 +82,7 @@ import {
   encodeRadioHeartbeatEnvelope,
   encodeRadioConfigEnvelope,
   encodeRadioLogControlEnvelope,
+  encodeRadioGpsControlEnvelope,
   applyRadioStatusToTelemetry,
   applyRadioLogStatus,
   sendRadioConfigSequence,
@@ -182,16 +204,19 @@ assert.equal(telemetryView.getInt16(8, true), -100);
 assert.equal(telemetryView.getUint8(16), 10);
 assert.equal(telemetryView.getUint16(18, true), 16800);
 assert.equal(telemetryView.getInt16(44, true), 33);
-assert.ok(Math.abs(telemetryView.getFloat32(46, true) - 47.1164) < 0.00001);
-assert.ok(Math.abs(telemetryView.getFloat32(50, true) - (-88.5385)) < 0.00001);
+// Offsets 46-53 were float32 latitude/longitude; drone position now comes
+// only from DRONE_GPS, so they are reserved zeros and no longer decoded -
+// even when a caller still passes the old keys.
+assert.deepEqual(Array.from(telemetryPayload.subarray(46, 54)), new Array(8).fill(0));
 
 const decodedTelemetry = decodePayload(telemetrySchema, telemetryPayload);
 assert.equal(decodedTelemetry.loopTimeAvg, 1001);
 assert.equal(decodedTelemetry.runTime, 65535);
 assert.equal(decodedTelemetry.gimbalPitch, -100);
 assert.equal(decodedTelemetry.posZ, 33);
-assert.ok(Math.abs(decodedTelemetry.latitude - 47.1164) < 0.00001);
-assert.ok(Math.abs(decodedTelemetry.longitude - (-88.5385)) < 0.00001);
+assert.equal(decodedTelemetry.latitude, undefined);
+assert.equal(decodedTelemetry.longitude, undefined);
+assert.ok(telemetrySchema.fields.every((field) => !['latitude', 'longitude'].includes(field.key)));
 assert.throws(
   () => decodePayload(telemetrySchema, telemetryPayload.slice(0, 63)),
   /exactly 64 bytes/,
@@ -221,7 +246,7 @@ assert.equal(decodedTripped.watchDog.tripped, true);
 assert.equal(decodedTripped.watchDog._reserved, 0);
 // The pre-64-byte fields are untouched by the extension.
 assert.equal(decodedTripped.loopTimeAvg, decodedTelemetry.loopTimeAvg);
-assert.ok(Math.abs(decodedTripped.longitude - decodedTelemetry.longitude) < 1e-9);
+assert.equal(decodedTripped.posZ, decodedTelemetry.posZ);
 
 const telemetryFrame = buildPacket(0x4321, USB_MESSAGE_TYPES.TELEMETRY, telemetryPayload);
 assert.equal(telemetryFrame.length, TELEMETRY_FRAME_SIZE);
@@ -844,5 +869,191 @@ assert.equal(formatDuration(295_384), '82 h 03 min');
 assert.equal(formatDuration(125), '2 min');
 assert.equal(formatDuration(42), '42 s');
 assert.equal(formatLogFileName(7), 'LOG007.BIN');
+
+// --- GPS, RTK and the base station's status LED ---
+
+assert.equal(USB_MESSAGE_TYPES.BASE_STATUS, 8);
+assert.equal(USB_MESSAGE_TYPES.BASE_INDICATOR, 9);
+assert.equal(USB_MESSAGE_TYPES.DRONE_GPS, 11);
+assert.equal(USB_MESSAGE_TYPES.GPS_CONTROL, 12);
+assert.equal(RADIO_MESSAGE_TYPES.GPS, 17);
+assert.equal(RADIO_MESSAGE_TYPES.GPS_CONTROL, 18);
+assert.equal(RADIO_MESSAGE_TYPE_NAMES[RADIO_MESSAGE_TYPES.TIME_PONG], 'Time Pong');
+
+// Every schema's fields add up to its declared size.
+for (const [id, size] of [
+  [USB_MESSAGE_TYPES.BASE_STATUS, BASE_STATUS_PAYLOAD_SIZE],
+  [USB_MESSAGE_TYPES.BASE_INDICATOR, BASE_INDICATOR_PAYLOAD_SIZE],
+  [USB_MESSAGE_TYPES.DRONE_GPS, DRONE_GPS_PAYLOAD_SIZE],
+  [USB_MESSAGE_TYPES.GPS_CONTROL, GPS_CONTROL_PAYLOAD_SIZE],
+  [USB_MESSAGE_TYPES.TELEMETRY, TELEMETRY_PAYLOAD_SIZE],
+]) {
+  const schema = getSchemaById(id);
+  assert.equal(schema.fields.reduce((total, field) => total + fieldSize(field), 0), size, schema.name);
+  assert.equal(schema.payloadSize, size);
+}
+assert.equal(BASE_STATUS_PAYLOAD_SIZE, 32);
+assert.equal(DRONE_GPS_PAYLOAD_SIZE, 32);
+// Hidden from the builder: sent by the dashboard itself / the panel button.
+for (const id of [USB_MESSAGE_TYPES.BASE_INDICATOR, USB_MESSAGE_TYPES.GPS_CONTROL]) {
+  assert.ok(!getOutboundSchemas().some((schema) => schema.id === id));
+}
+
+// BASE_STATUS: offsets and fixed-point scales.
+const baseStatusSchema = getSchemaById(USB_MESSAGE_TYPES.BASE_STATUS);
+const baseStatusValues = {
+  latitude: 47.1163123, longitude: -88.5387456, altitudeMsl: 190.512,
+  hdop: 0.83, fixQuality: GPS_FIX_QUALITY.SPS, satsUsed: 16, satsInView: 22,
+  rtkState: RTK_STATES.SURVEYING, correctionBytesPerSec: 520, correctionAgeMs: 310,
+  droneRxAgeMs: GPS_AGE_NEVER, gpsTimeMs: 45_296_789,
+  flags: { gnssPresent: true, positionValid: true }, surveyInSeconds: 75,
+};
+const baseStatusBytes = encodePayload(baseStatusSchema, baseStatusValues);
+const baseView = new DataView(baseStatusBytes.buffer, baseStatusBytes.byteOffset, baseStatusBytes.byteLength);
+assert.equal(baseStatusBytes.length, 32);
+assert.equal(baseView.getInt32(0, true), 471163123);
+assert.equal(baseView.getInt32(4, true), -885387456);
+assert.equal(baseView.getInt32(8, true), 190512);
+assert.equal(baseView.getUint16(12, true), 83);
+assert.equal(baseView.getUint8(14), GPS_FIX_QUALITY.SPS);
+assert.equal(baseView.getUint8(15), 16);
+assert.equal(baseView.getUint8(16), 22);
+assert.equal(baseView.getUint8(17), RTK_STATES.SURVEYING);
+assert.equal(baseView.getUint16(18, true), 520);
+assert.equal(baseView.getUint16(20, true), 310);
+assert.equal(baseView.getUint16(22, true), 0xffff);
+assert.equal(baseView.getUint32(24, true), 45_296_789);
+assert.equal(baseView.getUint8(28), 0b11);
+assert.equal(baseView.getUint16(29, true), 75);
+assert.equal(baseView.getUint8(31), 0);
+const decodedBase = decodePayload(baseStatusSchema, baseStatusBytes);
+assert.ok(Math.abs(decodedBase.latitude - 47.1163123) < 1e-9);
+assert.ok(Math.abs(decodedBase.longitude - (-88.5387456)) < 1e-9);
+assert.ok(Math.abs(decodedBase.altitudeMsl - 190.512) < 1e-9);
+assert.ok(Math.abs(decodedBase.hdop - 0.83) < 1e-9);
+assert.equal(decodedBase.flags.positionValid, true);
+assert.equal(decodedBase.surveyInSeconds, 75);
+assert.throws(() => decodePayload(baseStatusSchema, new Uint8Array(31)), /exactly 32 bytes/);
+// int32 at 1e-7 deg: one step is ~1.1 cm, far finer than float32's ~0.4 m.
+assert.ok(Math.abs(decodePayload(baseStatusSchema, encodePayload(baseStatusSchema, { ...baseStatusValues, latitude: 47.11630001 })).latitude - 47.1163) < 1.5e-7);
+
+// DRONE_GPS: offsets, and the identical bytes as an RF GPS message.
+const droneGpsSchema = getSchemaById(USB_MESSAGE_TYPES.DRONE_GPS);
+const droneGpsValues = {
+  latitude: -33.8567844, longitude: 151.2152967, altitudeMsl: 58.25, heightAboveStart: -1.5,
+  hdop: 0.6, correctionAgeMs: 450, fixQuality: GPS_FIX_QUALITY.RTK_INT, satsUsed: 14, satsInView: 21,
+  flags: { fixValid: true, startHeightSet: true }, controlCount: 3, controlResult: 2, gpsTimeMs: 1234,
+};
+const droneGpsBytes = encodePayload(droneGpsSchema, droneGpsValues);
+const gpsView = new DataView(droneGpsBytes.buffer, droneGpsBytes.byteOffset, droneGpsBytes.byteLength);
+assert.equal(droneGpsBytes.length, 32);
+assert.equal(gpsView.getInt32(0, true), -338567844);
+assert.equal(gpsView.getInt32(4, true), 1512152967);
+assert.equal(gpsView.getInt32(8, true), 58250);
+assert.equal(gpsView.getInt32(12, true), -1500);
+assert.equal(gpsView.getUint16(16, true), 60);
+assert.equal(gpsView.getUint16(18, true), 450);
+assert.equal(gpsView.getUint8(20), GPS_FIX_QUALITY.RTK_INT);
+assert.equal(gpsView.getUint8(21), 14);
+assert.equal(gpsView.getUint8(22), 21);
+assert.equal(gpsView.getUint8(23), 0b11);
+assert.equal(gpsView.getUint8(24), 3);
+assert.equal(gpsView.getUint8(25), 2);
+assert.equal(gpsView.getUint32(26, true), 1234);
+assert.deepEqual(Array.from(droneGpsBytes.subarray(30)), [0, 0]);
+const decodedGps = decodePayload(droneGpsSchema, droneGpsBytes);
+assert.ok(Math.abs(decodedGps.heightAboveStart - (-1.5)) < 1e-9);
+assert.equal(decodedGps.flags.startHeightSet, true);
+assert.equal(decodedGps.controlCount, 3);
+assert.deepEqual(Array.from(encodeRadioMessage(RADIO_MESSAGE_TYPES.GPS, droneGpsValues)), Array.from(droneGpsBytes));
+assert.deepEqual(decodeRadioMessage(RADIO_MESSAGE_TYPES.GPS, droneGpsBytes), decodedGps);
+
+// GPS_CONTROL: same 8 bytes on both links.
+const gpsControlSchema = getSchemaById(USB_MESSAGE_TYPES.GPS_CONTROL);
+const gpsControlBytes = encodePayload(gpsControlSchema, { action: GPS_CONTROL_ACTIONS.SET_START_HEIGHT });
+assert.deepEqual(Array.from(gpsControlBytes), [1, 0, 0, 0, 0, 0, 0, 0]);
+assert.deepEqual(
+  Array.from(encodeRadioGpsControlEnvelope({ action: GPS_CONTROL_ACTIONS.SET_START_HEIGHT })),
+  [1, 0, RADIO_MESSAGE_TYPES.GPS_CONTROL, ...gpsControlBytes],
+);
+
+// BASE_INDICATOR: 16-bit reasons field and offsets.
+const indicatorSchema = getSchemaById(USB_MESSAGE_TYPES.BASE_INDICATOR);
+const indicatorBytes = encodePayload(indicatorSchema, {
+  droneMode: DRONE_STATES.MAN_FLIGHT,
+  requestedMode: DRONE_STATES.AUTO_FLIGHT,
+  severity: INDICATOR_SEVERITY.CRITICAL,
+  reasons: { batteryLow: true, rssiCritical: true, estop: true },
+  dashFlags: { controllerPresent: true, logging: true },
+  sequence: 200,
+});
+assert.deepEqual(Array.from(indicatorBytes), [11, 12, 2, 0b01001001, 0, 0b11, 200, 0]);
+const decodedIndicator = decodePayload(indicatorSchema, indicatorBytes);
+assert.equal(decodedIndicator.reasons.rssiCritical, true);
+assert.equal(decodedIndicator.reasons.rssiWeak, false);
+assert.equal(decodedIndicator.reasons._raw, 0b01001001);
+// A reason bit above 7 survives the 16-bit field.
+const highBit = new Uint8Array([4, 4, 0, 0, 0x80, 0, 0, 0]);
+assert.equal(decodePayload(indicatorSchema, highBit).reasons._reserved, 0x8000);
+assert.equal(encodePayload(indicatorSchema, {})[0], INDICATOR_UNKNOWN_MODE);
+
+// RSSI is a positive magnitude; placeholders -85 weak, -95 critical.
+assert.equal(RSSI_WEAK_DBM, 85);
+assert.equal(RSSI_CRITICAL_DBM, 95);
+assert.equal(rssiLevel(0), null);
+assert.equal(rssiLevel(undefined), null);
+assert.equal(rssiLevel(60), 'ok');
+assert.equal(rssiLevel(85), 'weak');
+assert.equal(rssiLevel(95), 'critical');
+
+// Warning summary: the worst reason sets the severity.
+assert.deepEqual(summarizeWarnings({}).severity, INDICATOR_SEVERITY.OK);
+assert.equal(summarizeWarnings({ batteryMillivolts: 16000, rssi: 60 }).severity, INDICATOR_SEVERITY.OK);
+const lowBattery = summarizeWarnings({ batteryMillivolts: 14200 }); // ~33%
+assert.equal(lowBattery.reasons.batteryLow, true);
+assert.equal(lowBattery.reasons.batteryCritical, false);
+assert.equal(lowBattery.severity, INDICATOR_SEVERITY.WARNING);
+const criticalBattery = summarizeWarnings({ batteryMillivolts: 13300 }); // ~6%
+assert.equal(criticalBattery.reasons.batteryLow, false);
+assert.equal(criticalBattery.reasons.batteryCritical, true);
+assert.equal(criticalBattery.severity, INDICATOR_SEVERITY.CRITICAL);
+assert.equal(summarizeWarnings({ rssi: 90 }).severity, INDICATOR_SEVERITY.WARNING);
+assert.equal(summarizeWarnings({ rssi: 90, telemetryStale: true }).severity, INDICATOR_SEVERITY.CRITICAL);
+assert.equal(summarizeWarnings({ batteryMillivolts: 0 }).reasons.batteryCritical, false); // not reported
+
+// RF size table: GPS is 32 bytes, everything else still 8.
+assert.equal(radioMessageSize(RADIO_MESSAGE_TYPES.GPS), 32);
+assert.equal(radioMessageSize(RADIO_MESSAGE_TYPES.STATUS0), 8);
+assert.equal(radioMessageSize(200), null);
+assert.ok(Object.values(RADIO_MESSAGE_SIZES).every((size) => size <= RADIO_MAX_MESSAGE_SIZE));
+
+// Size-aware envelope: a 32-byte GPS message, with and without RSSI.
+const gpsEnvelope = new Uint8Array([0, 5, RADIO_MESSAGE_TYPES.GPS, ...droneGpsBytes, 77]);
+const decodedGpsEnvelope = decodePayload(radioPacketSchema, gpsEnvelope);
+assert.equal(decodedGpsEnvelope.rssi, 77);
+assert.equal(decodedGpsEnvelope.radioMessageTypeName, 'GPS');
+assert.deepEqual(decodedGpsEnvelope.decodedMessage, decodedGps);
+assert.equal(decodePayload(radioPacketSchema, gpsEnvelope.slice(0, 35)).rssi, null);
+assert.throws(() => decodePayload(radioPacketSchema, gpsEnvelope.slice(0, 12)), /GPS requires 35 or 36 bytes/);
+// It fits a USB frame, and the stream parser handles it.
+const gpsFrame = buildPacket(9, USB_MESSAGE_TYPES.RADIO_PACKET, gpsEnvelope);
+assert.equal(new PacketStreamParser().push(gpsFrame).length, 1);
+// Outbound requests must match the table.
+assert.throws(() => encodeRadioPacketEnvelope(RADIO_MESSAGE_TYPES.GPS, new Uint8Array(8)), /exactly 32 bytes/);
+// An unknown RF type keeps the 8-byte rule at 11/12 bytes and is shown raw otherwise.
+const unknownEight = decodePayload(radioPacketSchema, new Uint8Array([0, 1, 99, 1, 2, 3, 4, 5, 6, 7, 8, 40]));
+assert.equal(unknownEight.rssi, 40);
+assert.equal(unknownEight.radioPayload, '01 02 03 04 05 06 07 08');
+const unknownLong = decodePayload(radioPacketSchema, new Uint8Array([0, 1, 99, ...new Uint8Array(20).fill(7)]));
+assert.equal(unknownLong.rssi, null);
+assert.equal(unknownLong.decodedMessage.raw.split(' ').length, 20);
+
+assert.equal(formatFixQuality(GPS_FIX_QUALITY.RTK_INT), 'RTK fixed');
+assert.equal(formatFixQuality(GPS_FIX_QUALITY.RTK_FLOAT), 'RTK float');
+assert.equal(formatFixQuality(9), 'Unknown (9)');
+assert.equal(formatRtkState(RTK_STATES.SURVEYING), 'Surveying in');
+assert.equal(formatAgeMs(GPS_AGE_NEVER), 'Never');
+assert.equal(formatAgeMs(450), '450 ms');
+assert.equal(formatAgeMs(2500), '2.5 s');
 
 console.log('Protocol framing and payload decoder tests passed');

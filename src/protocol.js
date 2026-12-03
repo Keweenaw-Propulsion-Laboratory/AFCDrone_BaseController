@@ -51,10 +51,18 @@ export const USB_MESSAGE_TYPES = Object.freeze({
   // carry them, so a relay connection never sees them.
   LOG_STATUS: 6,
   LOG_CONTROL: 7,
-  // 8-9 are unused: HEARTBEAT deliberately shares the RF message number so
-  // the same 8 bytes carry the same type id on both links (AFC-Drone
-  // include/usb.h - "Same as Radio").
+  // The base station's own GPS/RTK status, and the dashboard's signals for
+  // its status LED. Base-station-local USB frames, never RADIO_PACKETs.
+  BASE_STATUS: 8,
+  BASE_INDICATOR: 9,
+  // HEARTBEAT deliberately shares the RF message number so the same 8 bytes
+  // carry the same type id on both links (AFC-Drone include/usb.h - "Same as
+  // Radio").
   HEARTBEAT: 10,
+  // The drone's GPS record and its control (start-height reset). Byte for
+  // byte the same as RF GPS / GPS_CONTROL.
+  DRONE_GPS: 11,
+  GPS_CONTROL: 12,
 });
 
 // RadioHead header-flags values used on the RF69 link itself (distinct from
@@ -76,7 +84,50 @@ export const RADIO_MESSAGE_TYPES = Object.freeze({
   LOG_STATUS1: 12,
   LOG_STATUS2: 13,
   LOG_CONTROL: 14,
+  // Base <-> drone clock sync. The relay consumes the pong itself, so the
+  // dashboard only ever sees these as the relay's sent-confirmation mirrors.
+  TIME_PING: 15,
+  TIME_PONG: 16,
+  // The drone's GPS record (32 bytes, the USB DRONE_GPS layout) and its
+  // control (8 bytes, the USB GPS_CONTROL layout).
+  GPS: 17,
+  GPS_CONTROL: 18,
 });
+
+// RF messages are no longer all 8 bytes, and RADIO_PACKET carries no length
+// byte, so both ends keep this table: the envelope is
+// [dir][pktNum][rfType][RADIO_MESSAGE_SIZES[rfType] bytes][rssi?]. A type
+// missing from the table falls back to the original 8-byte rule.
+export const RADIO_DEFAULT_MESSAGE_SIZE = 8;
+export const RADIO_ENVELOPE_HEADER_SIZE = 3;
+// 64-byte USB payload - 3 header bytes - 1 RSSI byte; also what one RFM69
+// packet holds after RadioHead's 4-byte header.
+export const RADIO_MAX_MESSAGE_SIZE = 60;
+export const RADIO_MESSAGE_SIZES = Object.freeze({
+  [RADIO_MESSAGE_TYPES.SETUP]: 8,
+  [RADIO_MESSAGE_TYPES.STATUS0]: 8,
+  [RADIO_MESSAGE_TYPES.STATUS1]: 8,
+  [RADIO_MESSAGE_TYPES.STATUS2]: 8,
+  [RADIO_MESSAGE_TYPES.STATUS3]: 8,
+  [RADIO_MESSAGE_TYPES.STATUS4]: 8,
+  [RADIO_MESSAGE_TYPES.STATUS5]: 8,
+  [RADIO_MESSAGE_TYPES.STATUS6]: 8,
+  [RADIO_MESSAGE_TYPES.COMMAND]: 8,
+  [RADIO_MESSAGE_TYPES.CONFIG]: 8,
+  [RADIO_MESSAGE_TYPES.HEARTBEAT]: 8,
+  [RADIO_MESSAGE_TYPES.LOG_STATUS0]: 8,
+  [RADIO_MESSAGE_TYPES.LOG_STATUS1]: 8,
+  [RADIO_MESSAGE_TYPES.LOG_STATUS2]: 8,
+  [RADIO_MESSAGE_TYPES.LOG_CONTROL]: 8,
+  [RADIO_MESSAGE_TYPES.TIME_PING]: 8,
+  [RADIO_MESSAGE_TYPES.TIME_PONG]: 8,
+  [RADIO_MESSAGE_TYPES.GPS]: 32,
+  [RADIO_MESSAGE_TYPES.GPS_CONTROL]: 8,
+});
+
+export function radioMessageSize(radioMessageType) {
+  return RADIO_MESSAGE_SIZES[radioMessageType] ?? null;
+}
 
 export const RADIO_MESSAGE_TYPE_NAMES = Object.freeze({
   [RADIO_MESSAGE_TYPES.SETUP]: 'Setup',
@@ -94,6 +145,10 @@ export const RADIO_MESSAGE_TYPE_NAMES = Object.freeze({
   [RADIO_MESSAGE_TYPES.LOG_STATUS1]: 'Log Status1',
   [RADIO_MESSAGE_TYPES.LOG_STATUS2]: 'Log Status2',
   [RADIO_MESSAGE_TYPES.LOG_CONTROL]: 'Log Control',
+  [RADIO_MESSAGE_TYPES.TIME_PING]: 'Time Ping',
+  [RADIO_MESSAGE_TYPES.TIME_PONG]: 'Time Pong',
+  [RADIO_MESSAGE_TYPES.GPS]: 'GPS',
+  [RADIO_MESSAGE_TYPES.GPS_CONTROL]: 'GPS Control',
 });
 
 // The connection-identify handshake reuses USB_MESSAGE_TYPES.RAW, which no
@@ -238,6 +293,169 @@ export function batteryPercent(millivolts) {
 export function formatVoltage(millivolts) {
   if (!Number.isFinite(millivolts) || millivolts <= 0) return '--';
   return `${(millivolts / 1000).toFixed(2)} V`;
+}
+
+// --- GPS, RTK and the base station's status LED -----------------------------
+
+// The firmware's GPS_FixQuality (the NMEA GGA quality field). Shared by the
+// base station's and the drone's records.
+export const GPS_FIX_QUALITY = Object.freeze({
+  NO_FIX: 0,
+  SPS: 1,
+  DIFF: 2,
+  PPS: 3,
+  RTK_INT: 4,
+  RTK_FLOAT: 5,
+});
+
+export const GPS_FIX_QUALITY_NAMES = Object.freeze({
+  [GPS_FIX_QUALITY.NO_FIX]: 'No fix',
+  [GPS_FIX_QUALITY.SPS]: 'GPS',
+  [GPS_FIX_QUALITY.DIFF]: 'DGPS',
+  [GPS_FIX_QUALITY.PPS]: 'PPS',
+  [GPS_FIX_QUALITY.RTK_INT]: 'RTK fixed',
+  [GPS_FIX_QUALITY.RTK_FLOAT]: 'RTK float',
+});
+
+export function formatFixQuality(value) {
+  if (value === undefined || value === null) return '--';
+  return GPS_FIX_QUALITY_NAMES[value] ?? `Unknown (${value})`;
+}
+
+// BASE_STATUS rtkState. The base surveys its own position in before it can
+// broadcast corrections.
+export const RTK_STATES = Object.freeze({
+  NOT_BROADCASTING: 0,
+  SURVEYING: 1,
+  BROADCASTING: 2,
+  SURVEY_FAILED: 3,
+});
+
+export const RTK_STATE_NAMES = Object.freeze({
+  [RTK_STATES.NOT_BROADCASTING]: 'Not broadcasting',
+  [RTK_STATES.SURVEYING]: 'Surveying in',
+  [RTK_STATES.BROADCASTING]: 'Broadcasting',
+  [RTK_STATES.SURVEY_FAILED]: 'Survey-in failed',
+});
+
+export function formatRtkState(value) {
+  if (value === undefined || value === null) return '--';
+  return RTK_STATE_NAMES[value] ?? `Unknown (${value})`;
+}
+
+// uint16 millisecond ages saturate here; it also means "never".
+export const GPS_AGE_NEVER = 0xffff;
+
+export function formatAgeMs(ms) {
+  if (!Number.isFinite(ms)) return '--';
+  if (ms >= GPS_AGE_NEVER) return 'Never';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
+// Fixed-point scales. Positions are int32 at 1e-7 degree (1.1 cm north-south);
+// float32 is only ~0.4 m at 47 degrees, too coarse for RTK.
+export const GPS_DEGREE_SCALE = 1e7;
+export const GPS_MILLIMETER_SCALE = 1000;
+export const GPS_HDOP_SCALE = 100;
+const GPS_ALTITUDE_LIMIT_M = 2_000_000; // int32 mm range, in metres
+
+function gpsPositionFields(group) {
+  return [
+    { key: 'latitude', label: 'Latitude', type: 'int32', unit: 'deg', group, scale: GPS_DEGREE_SCALE, min: -90, max: 90, precision: 7 },
+    { key: 'longitude', label: 'Longitude', type: 'int32', unit: 'deg', group, scale: GPS_DEGREE_SCALE, min: -180, max: 180, precision: 7 },
+    { key: 'altitudeMsl', label: 'Altitude (MSL)', type: 'int32', unit: 'm', group, scale: GPS_MILLIMETER_SCALE, min: -GPS_ALTITUDE_LIMIT_M, max: GPS_ALTITUDE_LIMIT_M, precision: 3 },
+  ];
+}
+
+export const BASE_STATUS_PAYLOAD_SIZE = 32;
+export const BASE_INDICATOR_PAYLOAD_SIZE = 8;
+export const DRONE_GPS_PAYLOAD_SIZE = 32;
+export const GPS_CONTROL_PAYLOAD_SIZE = 8;
+
+export const GPS_CONTROL_ACTIONS = Object.freeze({
+  // Store the current MSL altitude as the start height.
+  SET_START_HEIGHT: 1,
+});
+
+export const GPS_CONTROL_RESULTS = Object.freeze({
+  OK: 0,
+  IN_FLIGHT: 1,
+  NO_FIX: 2,
+  UNKNOWN_ACTION: 3,
+});
+
+export const GPS_CONTROL_RESULT_LABELS = Object.freeze({
+  [GPS_CONTROL_RESULTS.OK]: 'OK',
+  [GPS_CONTROL_RESULTS.IN_FLIGHT]: 'Refused while flying',
+  [GPS_CONTROL_RESULTS.NO_FIX]: 'No valid GPS fix',
+  [GPS_CONTROL_RESULTS.UNKNOWN_ACTION]: 'Not supported by this firmware',
+});
+
+// RSSI is carried as a positive magnitude in dBm (72 means -72 dBm), on every
+// link. PLACEHOLDERS until range testing: the radio runs GFSK 250 kbps, where
+// RFM69HCW sensitivity is about -97 dBm.
+export const RSSI_WEAK_DBM = 85;
+export const RSSI_CRITICAL_DBM = 95;
+
+// 'ok' | 'weak' | 'critical', or null when there is no reading (0 / missing).
+export function rssiLevel(magnitude) {
+  if (!Number.isFinite(magnitude) || magnitude <= 0) return null;
+  if (magnitude >= RSSI_CRITICAL_DBM) return 'critical';
+  if (magnitude >= RSSI_WEAK_DBM) return 'weak';
+  return 'ok';
+}
+
+// BASE_INDICATOR: the dashboard sends signals and the base firmware owns the
+// LED pattern.
+export const INDICATOR_UNKNOWN_MODE = 0xfe;
+
+export const INDICATOR_SEVERITY = Object.freeze({
+  OK: 0,
+  WARNING: 1,
+  CRITICAL: 2,
+});
+
+// Bit positions in BASE_INDICATOR `reasons` (uint16), with each reason's
+// severity. Bits 7-15 are free.
+export const INDICATOR_REASONS = Object.freeze([
+  { key: 'batteryLow', label: 'Battery low', bit: 0, severity: INDICATOR_SEVERITY.WARNING },
+  { key: 'batteryCritical', label: 'Battery critical', bit: 1, severity: INDICATOR_SEVERITY.CRITICAL },
+  { key: 'rssiWeak', label: 'RSSI weak', bit: 2, severity: INDICATOR_SEVERITY.WARNING },
+  { key: 'rssiCritical', label: 'RSSI critical', bit: 3, severity: INDICATOR_SEVERITY.CRITICAL },
+  { key: 'telemetryStale', label: 'Telemetry stale', bit: 4, severity: INDICATOR_SEVERITY.CRITICAL },
+  { key: 'watchdogTripped', label: 'Watchdog tripped', bit: 5, severity: INDICATOR_SEVERITY.CRITICAL },
+  { key: 'estop', label: 'E-STOP', bit: 6, severity: INDICATOR_SEVERITY.CRITICAL },
+]);
+
+/**
+ * The dashboard's warning summary: which reasons are set, and the overall
+ * severity (the worst of them). The same thresholds drive the header chips,
+ * so the LED and the page cannot disagree.
+ */
+export function summarizeWarnings({
+  batteryMillivolts = null,
+  rssi = null,
+  telemetryStale = false,
+  watchdogTripped = false,
+  estop = false,
+} = {}) {
+  const percent = batteryPercent(batteryMillivolts);
+  const radio = rssiLevel(rssi);
+  const reasons = {
+    batteryLow: percent !== null && percent <= BATTERY_LOW_PERCENT && percent > BATTERY_CRITICAL_PERCENT,
+    batteryCritical: percent !== null && percent <= BATTERY_CRITICAL_PERCENT,
+    rssiWeak: radio === 'weak',
+    rssiCritical: radio === 'critical',
+    telemetryStale: Boolean(telemetryStale),
+    watchdogTripped: Boolean(watchdogTripped),
+    estop: Boolean(estop),
+  };
+  let severity = INDICATOR_SEVERITY.OK;
+  for (const reason of INDICATOR_REASONS) {
+    if (reasons[reason.key]) severity = Math.max(severity, reason.severity);
+  }
+  return { reasons, severity };
 }
 
 // SD logger, from AFC-Drone include/logger.h (Logger::State, Logger::Result)
@@ -626,6 +844,8 @@ const RADIO_LOG_STATUS_SCHEMAS = {
 };
 
 export function decodeRadioMessage(radioMessageType, bytes) {
+  if (radioMessageType === RADIO_MESSAGE_TYPES.GPS) return decodePayload(DRONE_GPS_SCHEMA, bytes);
+  if (radioMessageType === RADIO_MESSAGE_TYPES.GPS_CONTROL) return decodePayload(GPS_CONTROL_SCHEMA, bytes);
   if (radioMessageType === RADIO_MESSAGE_TYPES.LOG_CONTROL) {
     return decodeLogControlPayload(bytes);
   }
@@ -649,6 +869,8 @@ export function decodeRadioMessage(radioMessageType, bytes) {
 }
 
 export function encodeRadioMessage(radioMessageType, values) {
+  if (radioMessageType === RADIO_MESSAGE_TYPES.GPS) return encodePayload(DRONE_GPS_SCHEMA, values);
+  if (radioMessageType === RADIO_MESSAGE_TYPES.GPS_CONTROL) return encodePayload(GPS_CONTROL_SCHEMA, values);
   if (radioMessageType === RADIO_MESSAGE_TYPES.LOG_CONTROL) {
     // Exactly 8 bytes on the radio, which leaves room for 7 label characters.
     return encodeLogControlPayload(values, RADIO_LOG_MARK_LABEL_MAX);
@@ -669,18 +891,34 @@ export function encodeRadioMessage(radioMessageType, values) {
   throw new Error(`Cannot encode radio message type ${radioMessageType}`);
 }
 
-const RADIO_PACKET_REQUEST_SIZE = 11;
-
+// [dir][pktNum][rfType][message][rssi?]. There is no length byte: the message
+// size comes from RADIO_MESSAGE_SIZES, and one byte after it is the RSSI
+// magnitude. A type missing from the table keeps the original rule (11 or 12
+// bytes = an 8-byte message); anything else of an unknown type is shown raw.
 function decodeRadioPacketPayload(payload) {
-  if (payload.byteLength !== 11 && payload.byteLength !== 12) {
-    throw new Error(`Radio Packet requires 11 or 12 bytes, received ${payload.byteLength}`);
+  const header = RADIO_ENVELOPE_HEADER_SIZE;
+  if (payload.byteLength < header + 1) {
+    throw new Error(`Radio Packet requires at least ${header + 1} bytes, received ${payload.byteLength}`);
   }
 
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const directionRaw = view.getUint8(0);
   const radioMessageType = view.getUint8(2);
-  const message = payload.subarray(3, 11);
+  const bodyLength = payload.byteLength - header;
 
+  let size = radioMessageSize(radioMessageType);
+  let known = size !== null;
+  if (!known && (bodyLength === RADIO_DEFAULT_MESSAGE_SIZE || bodyLength === RADIO_DEFAULT_MESSAGE_SIZE + 1)) {
+    size = RADIO_DEFAULT_MESSAGE_SIZE;
+    known = true;
+  }
+  if (known && bodyLength !== size && bodyLength !== size + 1) {
+    const name = RADIO_MESSAGE_TYPE_NAMES[radioMessageType] ?? `type ${radioMessageType}`;
+    throw new Error(`Radio Packet carrying ${name} requires ${header + size} or ${header + size + 1} bytes, received ${payload.byteLength}`);
+  }
+  if (!known) size = bodyLength;
+
+  const message = payload.subarray(header, header + size);
   return {
     direction: directionRaw === 1 ? 'sent' : 'received',
     directionRaw,
@@ -689,7 +927,7 @@ function decodeRadioPacketPayload(payload) {
     radioMessageTypeName: RADIO_MESSAGE_TYPE_NAMES[radioMessageType] ?? `Unknown (${radioMessageType})`,
     radioPayload: bytesToHex(message),
     decodedMessage: decodeRadioMessage(radioMessageType, message),
-    rssi: payload.byteLength === 12 ? view.getUint8(11) : null,
+    rssi: bodyLength === size + 1 ? view.getUint8(header + size) : null,
   };
 }
 
@@ -697,17 +935,69 @@ function decodeRadioPacketPayload(payload) {
 // request) and no real packet number (the relay assigns its own).
 function encodeRadioPacketPayload(values = {}) {
   const { radioMessageType, message } = values;
-  if (!(message instanceof Uint8Array) || message.byteLength !== 8) {
-    throw new Error('Radio message payload must be exactly 8 bytes');
+  const expected = radioMessageSize(radioMessageType);
+  if (!(message instanceof Uint8Array)) throw new Error('Radio message payload must be a Uint8Array');
+  if (expected !== null && message.byteLength !== expected) {
+    throw new Error(`Radio message payload must be exactly ${expected} bytes`);
+  }
+  if (message.byteLength < 1 || message.byteLength > RADIO_MAX_MESSAGE_SIZE) {
+    throw new Error(`Radio message payload must be 1-${RADIO_MAX_MESSAGE_SIZE} bytes`);
   }
 
-  const payload = new Uint8Array(RADIO_PACKET_REQUEST_SIZE);
+  const payload = new Uint8Array(RADIO_ENVELOPE_HEADER_SIZE + message.byteLength);
   payload[0] = 1; // direction hint: SENT
   payload[1] = 0; // packetNum placeholder
   payload[2] = radioMessageType & 0xff;
   payload.set(message, 3);
   return payload;
 }
+
+// The drone's GPS record. The same 32 bytes go out as USB DRONE_GPS (direct)
+// and RF GPS (relay), so one schema decodes both.
+const DRONE_GPS_SCHEMA = {
+  id: USB_MESSAGE_TYPES.DRONE_GPS,
+  name: 'Drone GPS',
+  direction: 'in',
+  payloadSize: DRONE_GPS_PAYLOAD_SIZE,
+  fields: [
+    ...gpsPositionFields('Drone GPS'),
+    { key: 'heightAboveStart', label: 'Height above start', type: 'int32', unit: 'm', group: 'Drone GPS', scale: GPS_MILLIMETER_SCALE, min: -GPS_ALTITUDE_LIMIT_M, max: GPS_ALTITUDE_LIMIT_M, precision: 3 },
+    { key: 'hdop', label: 'HDOP', type: 'uint16', group: 'Drone GPS', scale: GPS_HDOP_SCALE, min: 0, max: 655.35, precision: 2 },
+    { key: 'correctionAgeMs', label: 'RTK correction age', type: 'uint16', unit: 'ms', group: 'RTK', default: GPS_AGE_NEVER },
+    { key: 'fixQuality', label: 'Fix quality', type: 'uint8', group: 'Drone GPS' },
+    { key: 'satsUsed', label: 'Satellites used', type: 'uint8', group: 'Drone GPS' },
+    { key: 'satsInView', label: 'Satellites in view', type: 'uint8', group: 'Drone GPS' },
+    {
+      key: 'flags',
+      label: 'Flags',
+      type: 'bitfield8',
+      group: 'Drone GPS',
+      bits: [
+        { key: 'fixValid', label: 'Fix valid', bit: 0, default: false },
+        { key: 'startHeightSet', label: 'Start height set', bit: 1, default: false },
+      ],
+    },
+    // Increments for every handled GPS_CONTROL, whatever the result - the
+    // logger's commandCount/commandResult pattern.
+    { key: 'controlCount', label: 'Control count', type: 'uint8', group: 'Control' },
+    { key: 'controlResult', label: 'Last control result', type: 'uint8', group: 'Control' },
+    { key: 'gpsTimeMs', label: 'GPS time of day', type: 'uint32', unit: 'ms', group: 'Drone GPS' },
+    { key: 'reserved', label: 'Reserved', type: 'bytes', length: 2, default: new Uint8Array(2), hidden: true, group: 'Control' },
+  ],
+};
+
+const GPS_CONTROL_SCHEMA = {
+  id: USB_MESSAGE_TYPES.GPS_CONTROL,
+  name: 'GPS Control',
+  direction: 'out',
+  payloadSize: GPS_CONTROL_PAYLOAD_SIZE,
+  // Sent by the Set start height button.
+  builderHidden: true,
+  fields: [
+    { key: 'action', label: 'Action', type: 'uint8', default: GPS_CONTROL_ACTIONS.SET_START_HEIGHT },
+    { key: 'reserved', label: 'Reserved', type: 'bytes', length: 7, default: new Uint8Array(7), hidden: true },
+  ],
+};
 
 export const PACKET_SCHEMAS = [
   {
@@ -771,8 +1061,10 @@ export const PACKET_SCHEMAS = [
       { key: 'posY', label: 'Position Y', type: 'int16', unit: '', group: 'Position' },
       { key: 'posZ', label: 'Position Z', type: 'int16', unit: '', group: 'Position' },
 
-      { key: 'latitude', label: 'Latitude', type: 'float32', unit: 'deg', group: 'GPS', precision: 7 },
-      { key: 'longitude', label: 'Longitude', type: 'float32', unit: 'deg', group: 'GPS', precision: 7 },
+      // Offsets 46-53 used to be float32 latitude/longitude, which never
+      // carried a real fix. Drone position now comes only from DRONE_GPS
+      // (int32, 1e-7 deg), on both links; these bytes are reserved zeros.
+      { key: 'reservedPosition', label: 'Reserved', type: 'bytes', length: 8, default: new Uint8Array(8), hidden: true, group: 'Status' },
 
       // Appended when the record grew 54 -> 64; everything above keeps the
       // offset it already had.
@@ -780,6 +1072,68 @@ export const PACKET_SCHEMAS = [
       { key: 'reserved', label: 'Reserved', type: 'bytes', length: 9, default: new Uint8Array(9), hidden: true, group: 'Status' },
     ],
   },
+  {
+    id: USB_MESSAGE_TYPES.BASE_STATUS,
+    name: 'Base Status',
+    direction: 'in',
+    payloadSize: BASE_STATUS_PAYLOAD_SIZE,
+    fields: [
+      ...gpsPositionFields('Base GPS'),
+      { key: 'hdop', label: 'HDOP', type: 'uint16', group: 'Base GPS', scale: GPS_HDOP_SCALE, min: 0, max: 655.35, precision: 2 },
+      { key: 'fixQuality', label: 'Fix quality', type: 'uint8', group: 'Base GPS' },
+      { key: 'satsUsed', label: 'Satellites used', type: 'uint8', group: 'Base GPS' },
+      { key: 'satsInView', label: 'Satellites in view', type: 'uint8', group: 'Base GPS' },
+      { key: 'rtkState', label: 'RTK state', type: 'uint8', group: 'RTK' },
+      { key: 'correctionBytesPerSec', label: 'Correction rate', type: 'uint16', unit: 'B/s', group: 'RTK' },
+      { key: 'correctionAgeMs', label: 'Last correction sent', type: 'uint16', unit: 'ms', group: 'RTK', default: GPS_AGE_NEVER },
+      { key: 'droneRxAgeMs', label: 'Last drone packet', type: 'uint16', unit: 'ms', group: 'Link', default: GPS_AGE_NEVER },
+      { key: 'gpsTimeMs', label: 'GPS time of day', type: 'uint32', unit: 'ms', group: 'Base GPS' },
+      {
+        key: 'flags',
+        label: 'Flags',
+        type: 'bitfield8',
+        group: 'Base GPS',
+        bits: [
+          { key: 'gnssPresent', label: 'GNSS module present', bit: 0, default: false },
+          { key: 'positionValid', label: 'Position valid', bit: 1, default: false },
+        ],
+      },
+      { key: 'surveyInSeconds', label: 'Survey-in time', type: 'uint16', unit: 's', group: 'RTK' },
+      { key: 'reserved', label: 'Reserved', type: 'bytes', length: 1, default: new Uint8Array(1), hidden: true, group: 'RTK' },
+    ],
+  },
+  {
+    id: USB_MESSAGE_TYPES.BASE_INDICATOR,
+    name: 'Base Indicator',
+    direction: 'out',
+    payloadSize: BASE_INDICATOR_PAYLOAD_SIZE,
+    // Sent on a timer by the controller's dashboard, never by hand.
+    builderHidden: true,
+    fields: [
+      { key: 'droneMode', label: 'Drone mode (reported)', type: 'uint8', default: INDICATOR_UNKNOWN_MODE },
+      { key: 'requestedMode', label: 'Requested mode', type: 'uint8', default: DRONE_STATES.SAFE },
+      { key: 'severity', label: 'Severity', type: 'uint8', default: INDICATOR_SEVERITY.OK },
+      {
+        key: 'reasons',
+        label: 'Reasons',
+        type: 'bitfield16',
+        bits: INDICATOR_REASONS.map(({ key, label, bit }) => ({ key, label, bit, default: false })),
+      },
+      {
+        key: 'dashFlags',
+        label: 'Dashboard flags',
+        type: 'bitfield8',
+        bits: [
+          { key: 'controllerPresent', label: 'Controller present', bit: 0, default: false },
+          { key: 'logging', label: 'SD logging active', bit: 1, default: false },
+        ],
+      },
+      { key: 'sequence', label: 'Sequence', type: 'uint8' },
+      { key: 'reserved', label: 'Reserved', type: 'uint8', default: 0, hidden: true },
+    ],
+  },
+  DRONE_GPS_SCHEMA,
+  GPS_CONTROL_SCHEMA,
   {
     id: USB_MESSAGE_TYPES.COMMAND,
     name: 'Command',
@@ -874,6 +1228,7 @@ export function getOutboundSchemas() {
 
 export function fieldSize(field) {
   if (field.type === 'bitfield8') return 1;
+  if (field.type === 'bitfield16') return 2;
   if (field.type === 'bytes' || field.type === 'string') return field.length ?? 0;
   const type = numericTypes[field.type];
   if (!type) throw new Error(`Unsupported field type: ${field.type}`);
@@ -908,17 +1263,18 @@ export function decodePayload(schema, payload) {
   let offset = 0;
 
   for (const field of schema.fields ?? []) {
-    if (field.type === 'bitfield8') {
-      const raw = view.getUint8(offset);
+    if (field.type === 'bitfield8' || field.type === 'bitfield16') {
+      const wide = field.type === 'bitfield16';
+      const raw = wide ? view.getUint16(offset, true) : view.getUint8(offset);
       const value = { _raw: raw };
       let knownMask = 0;
       for (const bit of field.bits ?? []) {
         knownMask |= 1 << bit.bit;
         value[bit.key] = Boolean(raw & (1 << bit.bit));
       }
-      value._reserved = raw & (~knownMask & 0xff);
+      value._reserved = raw & (~knownMask & (wide ? 0xffff : 0xff));
       result[field.key] = value;
-      offset += 1;
+      offset += wide ? 2 : 1;
       continue;
     }
 
@@ -959,15 +1315,20 @@ export function encodePayload(schema, values = {}) {
   for (const field of schema.fields ?? []) {
     const value = values[field.key] ?? field.default ?? 0;
 
-    if (field.type === 'bitfield8') {
+    if (field.type === 'bitfield8' || field.type === 'bitfield16') {
       let raw = 0;
       const bitValues = typeof value === 'object' && value !== null ? value : {};
       for (const bit of field.bits ?? []) {
         const enabled = bitValues[bit.key] ?? bit.default ?? false;
         if (enabled) raw |= 1 << bit.bit;
       }
-      view.setUint8(offset, raw & 0xff);
-      offset += 1;
+      if (field.type === 'bitfield16') {
+        view.setUint16(offset, raw & 0xffff, true);
+        offset += 2;
+      } else {
+        view.setUint8(offset, raw & 0xff);
+        offset += 1;
+      }
       continue;
     }
 
@@ -1054,7 +1415,7 @@ export function hexToBytes(text) {
 
 export function formatFieldValue(field, value) {
   if (value === undefined || value === null) return '--';
-  if (field.type === 'bitfield8') {
+  if (field.type === 'bitfield8' || field.type === 'bitfield16') {
     return (field.bits ?? []).filter((bit) => value[bit.key]).map((bit) => bit.label).join(', ') || 'None';
   }
   if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(field.precision)) {

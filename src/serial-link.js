@@ -126,19 +126,18 @@ export class PacketStreamParser {
  * Connects the dashboard to the Python server. The Python process owns the
  * actual serial port; browser clients only exchange bytes over WebSocket.
  */
-// What a read-only viewer may still transmit: configuration and SD logging.
-// The server enforces the same rule (viewer_frame_allowed in server.py).
+// What a read-only viewer may still transmit: configuration, SD logging and
+// GPS control (the start-height reset). The server enforces the same rule
+// (framing.check_outbound).
 const USB_TYPE_RADIO_PACKET = 2;
-const USB_TYPE_CONFIG = 5;
-const USB_TYPE_LOG_CONTROL = 7;
-const RADIO_TYPE_CONFIG = 9;
-const RADIO_TYPE_LOG_CONTROL = 14;
+const VIEWER_USB_TYPES = [5, 7, 12]; // CONFIG, LOG_CONTROL, GPS_CONTROL
+const VIEWER_RADIO_TYPES = [9, 14, 18]; // CONFIG, LOG_CONTROL, GPS_CONTROL
 
 function viewerMayTransmit(type, payload) {
-  if (type === USB_TYPE_CONFIG || type === USB_TYPE_LOG_CONTROL) return true;
+  if (VIEWER_USB_TYPES.includes(type)) return true;
   return type === USB_TYPE_RADIO_PACKET
     && payload.length >= 3
-    && (payload[2] === RADIO_TYPE_CONFIG || payload[2] === RADIO_TYPE_LOG_CONTROL);
+    && VIEWER_RADIO_TYPES.includes(payload[2]);
 }
 
 export class SerialLink extends EventTarget {
@@ -408,7 +407,7 @@ export class SerialLink extends EventTarget {
   async send(type, payload) {
     this.requireBridge();
     if (!this.isController && !viewerMayTransmit(type, payload)) {
-      throw new Error('Viewers can only change config and SD logging - request control first');
+      throw new Error('Viewers can only change config, SD logging and the GPS start height - request control first');
     }
     if (!this.connected) throw new Error('Server serial port is not connected');
     const frame = buildPacket(this.packetNumber++, type, payload);

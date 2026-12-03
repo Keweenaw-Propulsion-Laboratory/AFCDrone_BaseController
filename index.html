@@ -95,6 +95,11 @@
           <strong id="header-log-state">--</strong>
           <span id="header-log-detail" class="vehicle-chip-detail">No status</span>
         </div>
+        <div id="header-gps" class="vehicle-chip" title="No drone GPS received">
+          <span class="vehicle-chip-label">GPS</span>
+          <strong id="header-gps-state">--</strong>
+          <span id="header-gps-detail" class="vehicle-chip-detail">No GPS</span>
+        </div>
       </div>
     </header>
 
@@ -129,12 +134,12 @@
             <strong id="metric-loop-avg">-- us</strong>
             <small id="metric-loop-max">Max -- us</small>
           </article>
-          <article class="metric-card">
+          <article id="rssi-card" class="metric-card" title="Placeholder thresholds: weak at -85 dBm, critical at -95 dBm">
             <span class="metric-label">RSSI</span>
             <strong id="metric-rssi">--</strong>
             <small>Drone's self-reported uplink</small>
           </article>
-          <article class="metric-card">
+          <article id="downlink-rssi-card" class="metric-card" title="Placeholder thresholds: weak at -85 dBm, critical at -95 dBm">
             <span class="metric-label">Downlink RSSI</span>
             <strong id="metric-downlink-rssi">--</strong>
             <small>Base station's own reading (relay only)</small>
@@ -272,11 +277,67 @@
           </div>
         </article>
 
+        <article class="panel gps-panel">
+          <div class="panel-heading">
+            <div>
+              <h2>GPS &amp; RTK</h2>
+              <p>Drone GPS, the base station's RTK corrections, and the status LED signal</p>
+            </div>
+            <div class="toolbar-actions">
+              <span id="gps-command-status" class="subtle"></span>
+              <!-- In-page confirmation: window.confirm would freeze the heartbeat. -->
+              <span id="gps-confirm" class="gps-confirm" role="alertdialog" aria-live="assertive" hidden>
+                <span>Make the drone's current altitude height zero?</span>
+                <button id="gps-confirm-ok" class="primary small" type="button">Set</button>
+                <button id="gps-confirm-cancel" class="secondary small" type="button">Cancel</button>
+              </span>
+              <button id="gps-set-start" class="secondary" type="button" disabled>Set start height</button>
+            </div>
+          </div>
+          <div class="metric-grid">
+            <article id="drone-fix-card" class="metric-card">
+              <span class="metric-label">Drone fix</span>
+              <strong id="drone-fix">--</strong>
+              <small id="drone-fix-detail">No drone GPS</small>
+            </article>
+            <article id="drone-correction-card" class="metric-card">
+              <span class="metric-label">RTK correction age</span>
+              <strong id="drone-correction-age">--</strong>
+              <small id="drone-correction-detail">Time since the last RTK correction</small>
+            </article>
+            <article id="drone-height-card" class="metric-card">
+              <span class="metric-label">Height above start</span>
+              <strong id="drone-height">--</strong>
+              <small id="drone-height-detail">--</small>
+            </article>
+            <article id="base-fix-card" class="metric-card">
+              <span class="metric-label">Base station fix</span>
+              <strong id="base-fix">--</strong>
+              <small id="base-fix-detail">Base station not connected</small>
+            </article>
+            <article id="base-rtk-card" class="metric-card">
+              <span class="metric-label">Base RTK</span>
+              <strong id="base-rtk">--</strong>
+              <small id="base-rtk-detail">--</small>
+            </article>
+            <article id="base-link-card" class="metric-card">
+              <span class="metric-label">Drone to base</span>
+              <strong id="base-distance">--</strong>
+              <small id="base-link-detail">--</small>
+            </article>
+            <article id="led-signal-card" class="metric-card" title="What the base station's status LED is told: drone mode, requested mode and the worst warning">
+              <span class="metric-label">Status LED signal</span>
+              <strong id="led-signal">--</strong>
+              <small id="led-signal-detail">Not connected</small>
+            </article>
+          </div>
+        </article>
+
         <article class="panel map-panel">
           <div class="panel-heading map-heading">
             <div>
               <h2>Flight position</h2>
-              <p>Satellite imagery centered on the latest telemetry coordinates</p>
+              <p>Satellite imagery centered on the drone's GPS fix; the amber marker is the base station</p>
             </div>
             <div class="map-controls">
               <label class="switch-row"><input id="map-follow" type="checkbox" checked><span>Follow drone</span></label>
@@ -287,10 +348,11 @@
           <div class="map-stats" aria-live="polite">
             <span>Latitude <strong id="map-latitude">--</strong></span>
             <span>Longitude <strong id="map-longitude">--</strong></span>
+            <span>To base <strong id="map-base-distance">--</strong></span>
             <span>Zoom <strong id="map-zoom">22</strong></span>
           </div>
           <div id="telemetry-map" class="telemetry-map" role="region" aria-label="Satellite map showing the latest drone position">
-            <div id="map-status" class="map-status">Waiting for a non-zero GPS position</div>
+            <div id="map-status" class="map-status">Waiting for a drone GPS fix</div>
           </div>
           <p class="map-note">Map tiles load directly in each browser. Zoom 22 may digitally enlarge the highest-resolution imagery available for the location.</p>
         </article>

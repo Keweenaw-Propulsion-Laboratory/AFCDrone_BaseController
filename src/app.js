@@ -45,6 +45,20 @@ import {
   formatLogFileName,
   formatBytes,
   formatDuration,
+  GPS_FIX_QUALITY,
+  GPS_CONTROL_ACTIONS,
+  GPS_CONTROL_RESULTS,
+  GPS_CONTROL_RESULT_LABELS,
+  GPS_AGE_NEVER,
+  RTK_STATES,
+  INDICATOR_SEVERITY,
+  INDICATOR_REASONS,
+  INDICATOR_UNKNOWN_MODE,
+  formatFixQuality,
+  formatRtkState,
+  formatAgeMs,
+  rssiLevel,
+  summarizeWarnings,
 } from './protocol.js';
 import { SerialLink } from './serial-link.js';
 import {
@@ -52,6 +66,7 @@ import {
   encodeRadioHeartbeatEnvelope,
   encodeRadioConfigEnvelope,
   encodeRadioLogControlEnvelope,
+  encodeRadioGpsControlEnvelope,
   applyRadioStatusToTelemetry,
   applyRadioLogStatus,
   sendRadioConfigSequence,
@@ -149,6 +164,29 @@ const state = {
   pendingLogCommand: null,
   // Last seen flags.cardRemoved, so the alert fires once when the card is pulled.
   lastLogCardRemoved: false,
+  // The base station's own GPS/RTK status (BASE_STATUS), and the drone's GPS
+  // record (DRONE_GPS over USB, or RF GPS through the relay).
+  baseStatus: null,
+  baseStatusAt: null,
+  droneGps: null,
+  droneGpsAt: null,
+  // The base station's downlink RSSI magnitude from the RADIO_PACKET envelope.
+  downlinkRssi: null,
+  downlinkRssiAt: null,
+  // BASE_INDICATOR bookkeeping: free-running sequence, the last content sent
+  // (sequence excluded) and when, so it repeats at 4 Hz and goes out at once
+  // on a change.
+  indicatorSequence: 0,
+  lastIndicatorKey: null,
+  lastIndicatorSentAt: 0,
+  // Set by an E-STOP so the LED signal shows it for a few seconds.
+  estopAt: null,
+  // A Set start height request waiting for the DRONE_GPS that answers it,
+  // recognised by a controlCount different from the one seen at send time.
+  pendingGpsControl: null,
+  confirmingStartHeight: false,
+  // Demo-only: the simulated GPS receivers.
+  demoGps: null,
   // Demo-only: the simulated SD logger, which answers the Start/Stop buttons.
   demoLog: null,
   // Demo-only: the state the simulated vehicle is actually in.
@@ -186,6 +224,17 @@ const MODE_REQUEST_SLOW_MS = ESCALATION_DWELL_MS * 4;
 // selector's pending state is visible without hardware.
 const DEMO_MODE_ACK_DELAY_MS = 900;
 
+// BASE_STATUS arrives at 2 Hz and DRONE_GPS at 5 Hz.
+const BASE_STATUS_STALE_MS = 2000;
+const DRONE_GPS_STALE_MS = 2000;
+const DOWNLINK_RSSI_STALE_MS = 2000;
+// BASE_INDICATOR repeats this often, and immediately whenever it changes.
+// The base shows "no dashboard" after 2 s without one.
+const INDICATOR_INTERVAL_MS = 250;
+// How long the LED signal keeps the E-STOP reason after one is pulled.
+const ESTOP_INDICATOR_HOLD_MS = 5000;
+const GPS_CONTROL_TIMEOUT_MS = 3000;
+
 const CHART_RETENTION_MS = 30 * 60 * 1000;
 const CHART_MAX_POINTS_PER_PIXEL = 2;
 const IDENTIFY_TIMEOUT_MS = 1500;
@@ -197,6 +246,7 @@ const MAP_MAX_TRAIL_POINTS = 600;
 let telemetryMap = null;
 let mapTileLayer = null;
 let mapPositionMarker = null;
+let mapBaseMarker = null;
 let mapTrailLayer = null;
 let mapTrailCoordinates = [];
 let lastMapPosition = null;
@@ -427,6 +477,7 @@ function emergencyStopAll() {
 }
 
 async function performEmergencyStop() {
+  state.estopAt = performance.now();
   hideModeConfirm();
   clearPendingModeRequest();
   state.requestedDroneState = DRONE_STATES.SAFE;
@@ -509,6 +560,17 @@ function resetLinkMode() {
   state.lastLogStatusAt = null;
   state.pendingLogCommand = null;
   state.lastLogCardRemoved = false;
+  // A different link may lead to a different base station and drone.
+  state.baseStatus = null;
+  state.baseStatusAt = null;
+  state.droneGps = null;
+  state.droneGpsAt = null;
+  state.downlinkRssi = null;
+  state.downlinkRssiAt = null;
+  state.lastIndicatorKey = null;
+  state.pendingGpsControl = null;
+  hideStartHeightConfirm();
+  setTone('downlink-rssi-card', '');
   state.autoConfigReadDone = false;
   // Release to SAFE rather than to "no request": the firmware only acts on a
   // change, so the SAFE -> flight edge a reconnecting operator needs cannot
@@ -1084,15 +1146,42 @@ async function initializeOrientationView() {
   window.setTimeout(pollLoadStatus, 200);
 }
 
-function updateTelemetryMap(decoded) {
-  const latitude = Number(decoded.latitude);
-  const longitude = Number(decoded.longitude);
+function cssColor(name, fallback) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+}
 
+// Great-circle distance in metres. Used for the base-to-drone readout, which
+// must work before the map (and Leaflet's own distance()) exists.
+function distanceMeters(a, b) {
+  const R = 6_371_008.8;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.latitude - a.latitude);
+  const dLon = toRad(b.longitude - a.longitude);
+  const h = Math.sin(dLat / 2) ** 2
+    + Math.cos(toRad(a.latitude)) * Math.cos(toRad(b.latitude)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+function droneGpsHasFix(gps) {
+  return Boolean(gps?.flags?.fixValid)
+    && gps.fixQuality !== GPS_FIX_QUALITY.NO_FIX
+    && isValidTelemetryPosition(gps.latitude, gps.longitude);
+}
+
+function baseHasFix(base) {
+  return Boolean(base?.flags?.positionValid) && isValidTelemetryPosition(base.latitude, base.longitude);
+}
+
+// Drone position comes only from DRONE_GPS (USB) / RF GPS (relay). The old
+// TELEMETRY float lat/lon never carried a real fix and are now reserved.
+function updateDroneMap(gps) {
+  const latitude = Number(gps.latitude);
+  const longitude = Number(gps.longitude);
   setText('map-latitude', Number.isFinite(latitude) ? latitude.toFixed(7) : '--');
   setText('map-longitude', Number.isFinite(longitude) ? longitude.toFixed(7) : '--');
 
-  if (!isValidTelemetryPosition(latitude, longitude)) {
-    setMapStatus('Waiting for a non-zero GPS position');
+  if (!droneGpsHasFix(gps)) {
+    setMapStatus(lastMapPosition ? 'Drone GPS fix lost - showing the last fixed position' : 'Waiting for a drone GPS fix');
     return;
   }
 
@@ -1100,23 +1189,20 @@ function updateTelemetryMap(decoded) {
   if (!telemetryMap) return;
 
   const position = window.L.latLng(latitude, longitude);
-  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#42b8ff';
-
   if (!mapPositionMarker) {
     mapPositionMarker = window.L.circleMarker(position, {
       radius: 8,
       color: '#ffffff',
       weight: 3,
-      fillColor: accent,
+      fillColor: cssColor('--accent', '#42b8ff'),
       fillOpacity: 0.9,
       className: 'drone-position-marker',
     }).addTo(telemetryMap);
   } else {
     mapPositionMarker.setLatLng(position);
   }
-
   mapPositionMarker.bindTooltip(
-    `Drone<br>${latitude.toFixed(7)}, ${longitude.toFixed(7)}`,
+    `Drone - ${escapeHtml(formatFixQuality(gps.fixQuality))}<br>${latitude.toFixed(7)}, ${longitude.toFixed(7)}`,
     { direction: 'top', offset: [0, -8] },
   );
 
@@ -1138,9 +1224,38 @@ function updateTelemetryMap(decoded) {
 
   setText('map-zoom', telemetryMap.getZoom());
   setMapStatus(
-    mapTileError ? 'GPS position received; satellite imagery is unavailable.' : 'Tracking latest GPS position',
+    mapTileError ? 'GPS position received; satellite imagery is unavailable.' : 'Tracking the drone GPS position',
     mapTileError ? 'error' : 'success',
   );
+}
+
+function updateBaseMarker(base) {
+  if (!baseHasFix(base)) return;
+  if (!telemetryMap) initializeMap();
+  if (!telemetryMap) return;
+
+  const position = window.L.latLng(base.latitude, base.longitude);
+  if (!mapBaseMarker) {
+    mapBaseMarker = window.L.circleMarker(position, {
+      radius: 7,
+      color: '#ffffff',
+      weight: 2,
+      fillColor: cssColor('--warning', '#ffbe55'),
+      fillOpacity: 0.95,
+      className: 'base-position-marker',
+    }).addTo(telemetryMap);
+  } else {
+    mapBaseMarker.setLatLng(position);
+  }
+  mapBaseMarker.bindTooltip(
+    `Base station - ${escapeHtml(formatRtkState(base.rtkState))}<br>${base.latitude.toFixed(7)}, ${base.longitude.toFixed(7)}`,
+    { direction: 'top', offset: [0, -7] },
+  );
+  // Until the drone has a fix, the base is the best thing to look at.
+  if (!lastMapPosition) {
+    telemetryMap.setView(position, MAP_ZOOM, { animate: false });
+    setText('map-zoom', telemetryMap.getZoom());
+  }
 }
 
 // Fires once per connection, as soon as the first telemetry sample tells us
@@ -1194,7 +1309,9 @@ function updateTelemetry(decoded) {
 
   setText('metric-loop-avg', `${decoded.loopTimeAvg ?? '--'} us`);
   setText('metric-loop-max', `Max ${decoded.loopTimeMax ?? '--'} us`);
-  setText('metric-rssi', decoded.rssi ?? '--');
+  // RSSI is a positive magnitude on every link (72 means -72 dBm).
+  setText('metric-rssi', formatRssi(Number(decoded.rssi)));
+  setTone('rssi-card', rssiTone(Number(decoded.rssi)));
   setText('metric-mode', formatDroneState(decoded.currentMode));
   setText('metric-runtime', formatRuntime(decoded.runTime));
   setText('metric-voltage', formatVoltage(Number(decoded.voltage)));
@@ -1206,7 +1323,6 @@ function updateTelemetry(decoded) {
   setText('loop-chart-latest-avg', formatChartValue(Number(decoded.loopTimeAvg), 'us'));
   setText('loop-chart-latest-max', formatChartValue(Number(decoded.loopTimeMax), 'us'));
   setText('rssi-chart-latest', formatChartValue(Number(decoded.rssi)));
-  updateTelemetryMap(decoded);
   updateOrientationView(decoded);
 
   const telemetryTable = $('#telemetry-table-body');
@@ -1255,6 +1371,9 @@ function updatePacketRate() {
   if (state.pendingModeRequest !== null) renderModeStatus();
   checkLogCommandTimeout();
   renderLogPanel();
+  checkGpsControlTimeout();
+  renderGpsPanel();
+  renderIndicatorCard();
 }
 
 // MARK: SD log
@@ -1534,6 +1653,327 @@ async function sendLogControl(action, label = '') {
     setText('log-command-status', error.message);
   }
   renderLogPanel();
+}
+
+// MARK: GPS, RTK and the base station's status LED
+
+const RSSI_TONES = { ok: 'ok', weak: 'warning', critical: 'danger' };
+
+function rssiTone(magnitude) {
+  return RSSI_TONES[rssiLevel(magnitude)] ?? '';
+}
+
+function formatRssi(magnitude) {
+  return Number.isFinite(magnitude) && magnitude > 0 ? `-${magnitude} dBm` : '--';
+}
+
+function isFresh(at, staleMs) {
+  return at !== null && performance.now() - at <= staleMs;
+}
+
+function formatMeters(meters, digits = 2) {
+  if (!Number.isFinite(meters)) return '--';
+  if (Math.abs(meters) >= 1000) return `${(meters / 1000).toFixed(2)} km`;
+  return `${meters.toFixed(digits)} m`;
+}
+
+// RTK fixed is the goal; float and plain fixes work but are not RTK grade.
+function fixQualityTone(quality) {
+  if (quality === GPS_FIX_QUALITY.RTK_INT) return 'ok';
+  if (quality === GPS_FIX_QUALITY.RTK_FLOAT) return 'active';
+  if (quality === GPS_FIX_QUALITY.NO_FIX) return 'danger';
+  if (Number.isFinite(quality)) return 'warning';
+  return '';
+}
+
+function satsText(record) {
+  const hdop = Number.isFinite(record.hdop) ? ` - HDOP ${record.hdop.toFixed(2)}` : '';
+  return `${record.satsUsed ?? '--'} used / ${record.satsInView ?? '--'} in view${hdop}`;
+}
+
+function updateBaseStatus(decoded) {
+  const first = state.baseStatusAt === null;
+  state.baseStatus = decoded;
+  state.baseStatusAt = performance.now();
+  if (first) appendTerminal('Base station GPS status received - status LED signals enabled', 'system');
+  updateBaseMarker(decoded);
+  renderGpsPanel();
+}
+
+function updateDroneGps(decoded) {
+  state.droneGps = decoded;
+  state.droneGpsAt = performance.now();
+  updateDroneMap(decoded);
+
+  const pending = state.pendingGpsControl;
+  if (pending && Number.isInteger(decoded.controlCount) && decoded.controlCount !== pending.controlCount) {
+    state.pendingGpsControl = null;
+    const label = GPS_CONTROL_RESULT_LABELS[decoded.controlResult] ?? `Result ${decoded.controlResult}`;
+    if (decoded.controlResult === GPS_CONTROL_RESULTS.OK) {
+      setText('gps-command-status', `Start height set at ${new Date().toLocaleTimeString()}`);
+      appendTerminal(`GPS start height set (MSL ${formatMeters(decoded.altitudeMsl)})`, 'system');
+    } else {
+      setText('gps-command-status', `Start height refused: ${label}`);
+      showToast(`Start height refused: ${label}`, 'error');
+      appendTerminal(`GPS start height refused: ${label}`, 'system');
+    }
+  }
+  renderGpsPanel();
+}
+
+function checkGpsControlTimeout() {
+  const pending = state.pendingGpsControl;
+  if (!pending || performance.now() - pending.sentAt < GPS_CONTROL_TIMEOUT_MS) return;
+  state.pendingGpsControl = null;
+  setText('gps-command-status', 'No response from the drone');
+  showToast('The drone did not answer the start-height request. Its firmware may predate GPS support.', 'error');
+}
+
+function renderGpsPanel() {
+  const panel = $('.gps-panel');
+  if (!panel) return;
+
+  const gps = state.droneGps;
+  const gpsFresh = isFresh(state.droneGpsAt, DRONE_GPS_STALE_MS);
+  const base = state.baseStatus;
+  const baseFresh = isFresh(state.baseStatusAt, BASE_STATUS_STALE_MS);
+  panel.classList.toggle('stale', (Boolean(gps) && !gpsFresh) || (Boolean(base) && !baseFresh));
+
+  // Drone side.
+  if (!gps) {
+    setText('drone-fix', '--');
+    setText('drone-fix-detail', state.connected || state.demoRunning ? 'Waiting for drone GPS (needs GPS firmware)' : 'No drone GPS');
+    setText('drone-correction-age', '--');
+    setText('drone-correction-detail', 'Time since the last RTK correction');
+    setText('drone-height', '--');
+    setText('drone-height-detail', '--');
+    for (const id of ['drone-fix-card', 'drone-correction-card', 'drone-height-card']) setTone(id, '');
+  } else {
+    setText('drone-fix', formatFixQuality(gps.fixQuality));
+    setText('drone-fix-detail', gpsFresh ? satsText(gps) : `No drone GPS for over ${DRONE_GPS_STALE_MS / 1000} s`);
+    setTone('drone-fix-card', gps.flags?.fixValid ? fixQualityTone(gps.fixQuality) : 'danger');
+
+    setText('drone-correction-age', formatAgeMs(gps.correctionAgeMs));
+    let correctionTone = 'ok';
+    if (gps.correctionAgeMs >= GPS_AGE_NEVER) correctionTone = 'danger';
+    else if (gps.correctionAgeMs > 5000) correctionTone = 'danger';
+    else if (gps.correctionAgeMs > 2000) correctionTone = 'warning';
+    setTone('drone-correction-card', correctionTone);
+    setText('drone-correction-detail', gps.correctionAgeMs >= GPS_AGE_NEVER
+      ? 'No RTK correction received yet'
+      : 'Since the last RTK correction from the base');
+
+    const startSet = Boolean(gps.flags?.startHeightSet);
+    setText('drone-height', startSet ? formatMeters(gps.heightAboveStart) : 'Not set');
+    setText('drone-height-detail', `MSL ${formatMeters(gps.altitudeMsl)}`);
+    setTone('drone-height-card', startSet ? '' : 'warning');
+  }
+
+  // Base side.
+  if (!base) {
+    setText('base-fix', '--');
+    setText('base-fix-detail', state.linkMode === 'relay' ? 'Waiting for base status (needs GPS base firmware)' : 'Base station not connected');
+    setText('base-rtk', '--');
+    setText('base-rtk-detail', '--');
+    setText('base-distance', '--');
+    setText('base-link-detail', '--');
+    for (const id of ['base-fix-card', 'base-rtk-card', 'base-link-card']) setTone(id, '');
+  } else {
+    const flags = base.flags ?? {};
+    setText('base-fix', flags.gnssPresent === false ? 'No GNSS' : formatFixQuality(base.fixQuality));
+    const position = baseHasFix(base) ? ` - MSL ${formatMeters(base.altitudeMsl)}` : '';
+    setText('base-fix-detail', baseFresh ? `${satsText(base)}${position}` : `No base status for over ${BASE_STATUS_STALE_MS / 1000} s`);
+    // The base is the RTK reference, so it never has an RTK fix itself: any
+    // valid fix is good.
+    const baseFixBad = flags.gnssPresent === false || base.fixQuality === GPS_FIX_QUALITY.NO_FIX || !flags.positionValid;
+    setTone('base-fix-card', baseFixBad ? 'danger' : 'ok');
+
+    setText('base-rtk', formatRtkState(base.rtkState));
+    let rtkDetail = '';
+    let rtkTone = '';
+    if (base.rtkState === RTK_STATES.SURVEYING) {
+      rtkDetail = `Survey-in ${formatDuration(base.surveyInSeconds)}`;
+      rtkTone = 'active';
+    } else if (base.rtkState === RTK_STATES.BROADCASTING) {
+      rtkDetail = `${base.correctionBytesPerSec} B/s - last sent ${formatAgeMs(base.correctionAgeMs)} ago`;
+      rtkTone = base.correctionAgeMs > 2000 ? 'warning' : 'ok';
+    } else if (base.rtkState === RTK_STATES.SURVEY_FAILED) {
+      rtkDetail = `Survey-in failed after ${formatDuration(base.surveyInSeconds)}`;
+      rtkTone = 'danger';
+    } else {
+      rtkDetail = 'No corrections going to the drone';
+      rtkTone = 'warning';
+    }
+    setText('base-rtk-detail', rtkDetail);
+    setTone('base-rtk-card', rtkTone);
+
+    const distance = gps && droneGpsHasFix(gps) && baseHasFix(base) ? distanceMeters(base, gps) : null;
+    setText('base-distance', distance === null ? '--' : formatMeters(distance, 1));
+    setText('base-link-detail', base.droneRxAgeMs >= GPS_AGE_NEVER
+      ? 'No packet from the drone yet'
+      : `Last drone packet ${formatAgeMs(base.droneRxAgeMs)} ago`);
+    setTone('base-link-card', base.droneRxAgeMs > 1000 ? 'warning' : '');
+  }
+  setText('map-base-distance', $('#base-distance')?.textContent ?? '--');
+
+  // Start height: blocked in flight, needs a current GPS record, one at a time.
+  const button = $('#gps-set-start');
+  const inFlight = isFlightState(state.lastReportedMode);
+  const live = state.connected || state.demoRunning;
+  button.disabled = !live || !gpsFresh || inFlight || Boolean(state.pendingGpsControl) || state.confirmingStartHeight;
+  button.title = inFlight
+    ? 'The start height cannot be reset while the vehicle is in flight'
+    : 'Store the drone\'s current MSL altitude as height zero';
+  if (inFlight && state.confirmingStartHeight) hideStartHeightConfirm();
+
+  renderGpsHeaderChip(gps, gpsFresh);
+}
+
+function renderGpsHeaderChip(gps, fresh) {
+  const chip = $('#header-gps');
+  if (!chip) return;
+  chip.classList.toggle('stale', Boolean(gps) && !fresh);
+  if (!gps) {
+    setText('header-gps-state', '--');
+    setText('header-gps-detail', 'No GPS');
+    chip.dataset.tone = '';
+    chip.title = 'No drone GPS received';
+    return;
+  }
+  setText('header-gps-state', formatFixQuality(gps.fixQuality));
+  setText('header-gps-detail', gps.correctionAgeMs >= GPS_AGE_NEVER ? 'No corrections' : `Corr ${formatAgeMs(gps.correctionAgeMs)}`);
+  chip.dataset.tone = gps.flags?.fixValid ? fixQualityTone(gps.fixQuality) : 'danger';
+  chip.title = fresh ? 'Drone GPS - details on the Dashboard tab' : `No drone GPS for over ${DRONE_GPS_STALE_MS / 1000} s`;
+}
+
+// In-page confirmation, never window.confirm: a native dialog would freeze
+// the heartbeat timer and trip the drone's watchdog.
+function showStartHeightConfirm() {
+  state.confirmingStartHeight = true;
+  $('#gps-confirm').hidden = false;
+  renderGpsPanel();
+}
+
+function hideStartHeightConfirm() {
+  state.confirmingStartHeight = false;
+  $('#gps-confirm').hidden = true;
+}
+
+async function sendStartHeightReset() {
+  hideStartHeightConfirm();
+  const gps = state.droneGps;
+  if (!gps || state.pendingGpsControl) return;
+  if (isFlightState(state.lastReportedMode)) {
+    showToast('The start height cannot be reset while the vehicle is in flight', 'warning');
+    renderGpsPanel();
+    return;
+  }
+  try {
+    const values = { action: GPS_CONTROL_ACTIONS.SET_START_HEIGHT };
+    if (state.linkMode === 'relay') {
+      await sendFrame(USB_MESSAGE_TYPES.RADIO_PACKET, encodeRadioGpsControlEnvelope(values), values, 'Radio GPS Control');
+    } else {
+      const schema = getSchemaById(USB_MESSAGE_TYPES.GPS_CONTROL);
+      await sendFrame(schema.id, encodePayload(schema, values), values, 'GPS Control');
+    }
+    state.pendingGpsControl = { controlCount: gps.controlCount, sentAt: performance.now() };
+    setText('gps-command-status', 'Setting start height...');
+    if (state.demoRunning && !state.connected) applyDemoGpsControl();
+  } catch (error) {
+    showToast(error.message, 'error');
+    setText('gps-command-status', error.message);
+  }
+  renderGpsPanel();
+}
+
+// The worst RSSI currently known: the drone's uplink reading and, in relay
+// mode, the base station's downlink reading. Magnitudes, so larger is worse.
+function worstRssi() {
+  const readings = [];
+  const telemetryFresh = isFresh(state.lastTelemetryAt, TELEMETRY_STALE_MS);
+  if (telemetryFresh && Number(state.lastTelemetry?.rssi) > 0) readings.push(Number(state.lastTelemetry.rssi));
+  if (isFresh(state.downlinkRssiAt, DOWNLINK_RSSI_STALE_MS) && state.downlinkRssi > 0) readings.push(state.downlinkRssi);
+  return readings.length ? Math.max(...readings) : null;
+}
+
+// What the dashboard would tell the base station's LED right now.
+function currentIndicator() {
+  const telemetryFresh = isFresh(state.lastTelemetryAt, TELEMETRY_STALE_MS);
+  const logStatus = state.lastLogStatus;
+  const summary = summarizeWarnings({
+    batteryMillivolts: telemetryFresh ? Number(state.lastTelemetry?.voltage) : null,
+    rssi: worstRssi(),
+    // No telemetry at all counts too: the drone link is not up.
+    telemetryStale: !telemetryFresh,
+    watchdogTripped: state.lastWatchdogTripped,
+    estop: state.estopAt !== null && performance.now() - state.estopAt <= ESTOP_INDICATOR_HOLD_MS,
+  });
+  return {
+    droneMode: telemetryFresh && Number.isFinite(state.lastReportedMode) ? state.lastReportedMode : INDICATOR_UNKNOWN_MODE,
+    requestedMode: state.requestedDroneState,
+    severity: summary.severity,
+    reasons: summary.reasons,
+    dashFlags: {
+      controllerPresent: true,
+      logging: logStatusFresh() && logStatus?.state === LOG_STATES.LOGGING,
+    },
+  };
+}
+
+// Only the controller sends it, only to a base station that has announced
+// itself with a BASE_STATUS (so an older relay never sees an unknown type).
+function indicatorWillSend() {
+  return link.isController && state.connected && state.linkMode === 'relay' && state.baseStatusAt !== null;
+}
+
+function sendIndicator() {
+  if (!indicatorWillSend()) return;
+  const indicator = currentIndicator();
+  const key = JSON.stringify(indicator);
+  const now = performance.now();
+  if (key === state.lastIndicatorKey && now - state.lastIndicatorSentAt < INDICATOR_INTERVAL_MS) return;
+
+  state.lastIndicatorKey = key;
+  state.lastIndicatorSentAt = now;
+  state.indicatorSequence = (state.indicatorSequence + 1) & 0xff;
+  const schema = getSchemaById(USB_MESSAGE_TYPES.BASE_INDICATOR);
+  const payload = encodePayload(schema, { ...indicator, sequence: state.indicatorSequence });
+  // The server echoes it to the packet monitors only when its content changes.
+  link.send(schema.id, payload).catch(() => { /* link dropped; status resets state */ });
+}
+
+const SEVERITY_LABELS = {
+  [INDICATOR_SEVERITY.OK]: 'OK',
+  [INDICATOR_SEVERITY.WARNING]: 'Warning',
+  [INDICATOR_SEVERITY.CRITICAL]: 'Critical',
+};
+const SEVERITY_TONES = {
+  [INDICATOR_SEVERITY.OK]: 'ok',
+  [INDICATOR_SEVERITY.WARNING]: 'warning',
+  [INDICATOR_SEVERITY.CRITICAL]: 'danger',
+};
+
+// Shows every client what the base station's LED is being told, whether or
+// not this tab is the one sending it.
+function renderIndicatorCard() {
+  if (!$('#led-signal')) return;
+  const live = state.connected || state.demoRunning;
+  if (!live) {
+    setText('led-signal', '--');
+    setText('led-signal-detail', 'Not connected');
+    setTone('led-signal-card', '');
+    return;
+  }
+  const indicator = currentIndicator();
+  const active = INDICATOR_REASONS.filter((reason) => indicator.reasons[reason.key]).map((reason) => reason.label);
+  setText('led-signal', SEVERITY_LABELS[indicator.severity]);
+  let route;
+  if (indicatorWillSend()) route = 'Sent to the base station';
+  else if (state.linkMode !== 'relay') route = 'Not sent - no base station on this link';
+  else if (state.baseStatusAt === null) route = 'Not sent - base has not reported GPS status';
+  else route = 'Sent by the controller';
+  setText('led-signal-detail', active.length ? `${active.join(', ')} - ${route}` : route);
+  setTone('led-signal-card', SEVERITY_TONES[indicator.severity]);
 }
 
 // The drone latches TRIPPED rather than reporting the SAFE transition alone,
@@ -1841,6 +2281,8 @@ function handlePacket(packet) {
   if (!decodeError && effectiveType === USB_MESSAGE_TYPES.RADIO_PACKET) handleRadioPacket(decoded);
   if (!decodeError && effectiveType === USB_MESSAGE_TYPES.RAW) handleRawPacket(packet.payload);
   if (!decodeError && effectiveType === USB_MESSAGE_TYPES.LOG_STATUS) updateLogStatus(decoded);
+  if (!decodeError && effectiveType === USB_MESSAGE_TYPES.BASE_STATUS) updateBaseStatus(decoded);
+  if (!decodeError && effectiveType === USB_MESSAGE_TYPES.DRONE_GPS) updateDroneGps(decoded);
 
   addPacketRow({
     direction: 'RX',
@@ -1873,7 +2315,15 @@ function handleRadioPacket(decoded) {
   const { radioMessageType, decodedMessage, direction, rssi } = decoded;
   if (direction !== 'received') return; // ignore the relay's own sent-confirmation mirrors
 
-  if (rssi !== null) setText('metric-downlink-rssi', String(rssi));
+  if (rssi !== null && rssi > 0) {
+    state.downlinkRssi = rssi;
+    state.downlinkRssiAt = performance.now();
+    setText('metric-downlink-rssi', formatRssi(rssi));
+    setTone('downlink-rssi-card', rssiTone(rssi));
+  }
+
+  // One RF message carries the whole DRONE_GPS record.
+  if (radioMessageType === RADIO_MESSAGE_TYPES.GPS) updateDroneGps(decodedMessage);
 
   if (radioMessageType >= RADIO_MESSAGE_TYPES.STATUS0 && radioMessageType <= RADIO_MESSAGE_TYPES.STATUS6) {
     applyRadioStatusToTelemetry(state.relayTelemetry, radioMessageType, decodedMessage);
@@ -2418,6 +2868,7 @@ function updateFlightLockedControls() {
     button.title = note;
   }
   renderLogPanel();
+  renderGpsPanel();
 }
 
 function applyRadioConfigReply(operation, key, reply) {
@@ -2690,10 +3141,22 @@ function generateDemoTelemetry() {
     posX: Math.round(Math.sin(t * 0.1) * 100),
     posY: Math.round(Math.cos(t * 0.1) * 100),
     posZ: 15,
-    latitude: 47.1164,
-    longitude: -88.5385,
   };
   injectDemoPacket(USB_MESSAGE_TYPES.TELEMETRY, encodePayload(telemetrySchema, values));
+
+  // The drone reports GPS at 5 Hz, the base station at 2 Hz.
+  const gps = state.demoGps;
+  if (gps) {
+    const tick = performance.now();
+    if (tick - gps.lastDroneAt >= 200) {
+      gps.lastDroneAt = tick;
+      injectDemoDroneGps();
+    }
+    if (tick - gps.lastBaseAt >= 500) {
+      gps.lastBaseAt = tick;
+      injectDemoBaseStatus();
+    }
+  }
 
   // The real drone reports its logger once a second.
   const log = state.demoLog;
@@ -2702,6 +3165,89 @@ function generateDemoTelemetry() {
     advanceDemoLog(log, now);
     injectDemoLogStatus();
   }
+}
+
+// Demo-only: a base station surveying in beside the default map centre, and a
+// drone circling it whose fix walks No fix -> GPS -> RTK float -> RTK fixed.
+const DEMO_BASE = { latitude: 47.1163, longitude: -88.5387, altitudeMsl: 190.5 };
+const DEMO_SURVEY_S = 20;
+
+function createDemoGps() {
+  const now = performance.now();
+  return { startedAt: now, lastDroneAt: 0, lastBaseAt: 0, controlCount: 0, controlResult: GPS_CONTROL_RESULTS.OK, startAltitude: null };
+}
+
+function demoGpsElapsed() {
+  return (performance.now() - state.demoGps.startedAt) / 1000;
+}
+
+function demoDroneGpsValues() {
+  const gps = state.demoGps;
+  const t = demoGpsElapsed();
+  let fixQuality = GPS_FIX_QUALITY.NO_FIX;
+  if (t >= 30) fixQuality = GPS_FIX_QUALITY.RTK_INT;
+  else if (t >= DEMO_SURVEY_S) fixQuality = GPS_FIX_QUALITY.RTK_FLOAT;
+  else if (t >= 4) fixQuality = GPS_FIX_QUALITY.SPS;
+  const fixValid = fixQuality !== GPS_FIX_QUALITY.NO_FIX;
+  const angle = t * 0.25;
+  const altitudeMsl = DEMO_BASE.altitudeMsl + 3 + Math.sin(t * 0.3) * 2;
+  return {
+    latitude: DEMO_BASE.latitude + Math.sin(angle) * 0.00012,
+    longitude: DEMO_BASE.longitude + Math.cos(angle) * 0.00018,
+    altitudeMsl,
+    heightAboveStart: gps.startAltitude === null ? 0 : altitudeMsl - gps.startAltitude,
+    hdop: fixValid ? (fixQuality === GPS_FIX_QUALITY.RTK_INT ? 0.6 : 1.1) : 99.99,
+    correctionAgeMs: t >= DEMO_SURVEY_S ? Math.round(200 + ((t * 1000) % 700)) : GPS_AGE_NEVER,
+    fixQuality,
+    satsUsed: fixValid ? 14 : 0,
+    satsInView: Math.min(24, Math.floor(t * 2)),
+    flags: { fixValid, startHeightSet: gps.startAltitude !== null },
+    controlCount: gps.controlCount,
+    controlResult: gps.controlResult,
+    gpsTimeMs: Math.floor(Date.now() % 86_400_000),
+  };
+}
+
+function injectDemoDroneGps() {
+  if (!state.demoGps || !state.demoRunning) return;
+  const schema = getSchemaById(USB_MESSAGE_TYPES.DRONE_GPS);
+  injectDemoPacket(schema.id, encodePayload(schema, demoDroneGpsValues()));
+}
+
+function injectDemoBaseStatus() {
+  const t = demoGpsElapsed();
+  const surveyed = t >= DEMO_SURVEY_S;
+  const schema = getSchemaById(USB_MESSAGE_TYPES.BASE_STATUS);
+  injectDemoPacket(schema.id, encodePayload(schema, {
+    ...DEMO_BASE,
+    hdop: 0.8,
+    fixQuality: GPS_FIX_QUALITY.SPS,
+    satsUsed: 16,
+    satsInView: 22,
+    rtkState: surveyed ? RTK_STATES.BROADCASTING : RTK_STATES.SURVEYING,
+    correctionBytesPerSec: surveyed ? 520 : 0,
+    correctionAgeMs: surveyed ? Math.round((t * 1000) % 1000) : GPS_AGE_NEVER,
+    droneRxAgeMs: 40,
+    gpsTimeMs: Math.floor(Date.now() % 86_400_000),
+    flags: { gnssPresent: true, positionValid: true },
+    surveyInSeconds: Math.min(Math.floor(t), DEMO_SURVEY_S),
+  }));
+}
+
+// Mirrors the firmware: every request is counted, refused in flight or with
+// no fix, otherwise the current MSL altitude becomes height zero.
+function applyDemoGpsControl() {
+  const gps = state.demoGps;
+  if (!gps) return;
+  const current = demoDroneGpsValues();
+  gps.controlCount = (gps.controlCount + 1) & 0xff;
+  if (isFlightState(state.demoMode)) gps.controlResult = GPS_CONTROL_RESULTS.IN_FLIGHT;
+  else if (!current.flags.fixValid) gps.controlResult = GPS_CONTROL_RESULTS.NO_FIX;
+  else {
+    gps.controlResult = GPS_CONTROL_RESULTS.OK;
+    gps.startAltitude = current.altitudeMsl;
+  }
+  window.setTimeout(injectDemoDroneGps, 150);
 }
 
 function injectDemoPacket(type, payload) {
@@ -2812,6 +3358,7 @@ function toggleDemo() {
     state.demoBootDone = false;
     state.demoStartedAt = performance.now();
     state.demoLog = createDemoLog();
+    state.demoGps = createDemoGps();
     updateLinkModeDisplay();
     state.demoTimer = window.setInterval(generateDemoTelemetry, 100);
     $('#demo-button').textContent = 'Stop Demo';
@@ -2821,6 +3368,7 @@ function toggleDemo() {
   } else {
     resetLinkMode();
     state.demoLog = null;
+    state.demoGps = null;
     $('#demo-button').textContent = 'Demo Data';
     setConnectionStatus(false, 'Disconnected');
     appendTerminal('Demo telemetry stopped', 'system');
@@ -2937,6 +3485,9 @@ function bindEvents() {
   $('#log-mark-label').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !$('#log-mark').disabled) $('#log-mark').click();
   });
+  $('#gps-set-start').addEventListener('click', showStartHeightConfirm);
+  $('#gps-confirm-ok').addEventListener('click', sendStartHeightReset);
+  $('#gps-confirm-cancel').addEventListener('click', () => { hideStartHeightConfirm(); renderGpsPanel(); });
   $('#live-send').addEventListener('change', updateLiveSend);
   $('#live-rate').addEventListener('change', updateLiveSend);
   $('#schema-select').addEventListener('change', renderSchemaFields);
@@ -3030,6 +3581,7 @@ link.addEventListener('estop', () => {
 });
 link.addEventListener('estopnotice', (event) => {
   // Sent to every client, so tabs in the background learn of it too.
+  state.estopAt = performance.now();
   const message = event.detail.by === 'viewer'
     ? 'EMERGENCY STOP triggered by a viewer'
     : 'EMERGENCY STOP triggered by the pilot';
@@ -3111,18 +3663,25 @@ link.addEventListener('error', (event) => {
 // watchdog. Timers inside a dedicated worker are not throttled that way, so
 // the worker supplies the tick; the page falls back to setInterval if workers
 // are unavailable.
+// The LED signal rides the same unthrottled tick, so a background controller
+// tab keeps the base station from showing "no dashboard".
+function onHeartbeatTick() {
+  sendHeartbeat();
+  sendIndicator();
+}
+
 function startHeartbeatTimer() {
   try {
     const source = `setInterval(() => postMessage(0), ${HEARTBEAT_INTERVAL_MS});`;
     const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
     const worker = new Worker(url);
-    worker.onmessage = () => sendHeartbeat();
-    worker.onerror = () => { worker.terminate(); window.setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS); };
+    worker.onmessage = onHeartbeatTick;
+    worker.onerror = () => { worker.terminate(); window.setInterval(onHeartbeatTick, HEARTBEAT_INTERVAL_MS); };
     return;
   } catch {
     // fall through
   }
-  window.setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
+  window.setInterval(onHeartbeatTick, HEARTBEAT_INTERVAL_MS);
 }
 
 function initialize() {
@@ -3132,6 +3691,7 @@ function initialize() {
   renderModeStatus();
   updateWatchdogStatus(null);
   renderLogPanel();
+  renderGpsPanel();
   renderGenericBuilder();
   renderConfigForm();
   initializeMap();

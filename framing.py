@@ -19,10 +19,16 @@ USB_RADIO_PACKET = 2
 USB_TELEMETRY = 3
 USB_CONFIG = 5
 USB_LOG_CONTROL = 7
+USB_BASE_INDICATOR = 9
+USB_GPS_CONTROL = 12
 
 RADIO_STATUS0 = 1
 RADIO_CONFIG = 9
 RADIO_LOG_CONTROL = 14
+RADIO_GPS_CONTROL = 18
+
+# BASE_INDICATOR payload offset of its free-running sequence byte.
+INDICATOR_SEQUENCE_OFFSET = 6
 
 CONFIG_SET = 0x02
 CONFIG_ZERO_ALL = 0xFF
@@ -86,20 +92,24 @@ def _command_motors(frame_type: int, payload: bytes) -> tuple[int, int] | None:
 
 
 def _classify(frame_type: int, payload: bytes) -> tuple[str, int | None]:
-    """Name what a frame does: ('config', op), ('log', action), ('command', None)
-    or ('other', None)."""
+    """Name what a frame does: ('config', op), ('log', action), ('gps', action),
+    ('command', None) or ('other', None)."""
     if frame_type == USB_COMMAND:
         return "command", None
     if frame_type == USB_CONFIG and len(payload) >= 2:
         return "config", payload[1]
     if frame_type == USB_LOG_CONTROL and payload:
         return "log", payload[0]
+    if frame_type == USB_GPS_CONTROL and payload:
+        return "gps", payload[0]
     if frame_type == USB_RADIO_PACKET and len(payload) >= 4:
         inner, message = payload[2], payload[3:]
         if inner == RADIO_CONFIG and len(message) >= 2:
             return "config", message[1]  # ConfigPacket: version, state(op), ...
         if inner == RADIO_LOG_CONTROL and message:
             return "log", message[0]
+        if inner == RADIO_GPS_CONTROL and message:
+            return "gps", message[0]
         if inner == RADIO_COMMAND:
             return "command", None
     return "other", None
@@ -130,9 +140,10 @@ def check_outbound(data: bytes, *, is_controller: bool, drone_mode: int | None) 
     frame_type, payload = parsed
     kind, op = _classify(frame_type, payload)
 
-    # Viewers may only configure and log; nothing that moves the vehicle.
+    # Viewers may only configure, log and reset the GPS start height; nothing
+    # that moves the vehicle. BASE_INDICATOR is "other": controller only.
     if not is_controller and kind == "other":
-        return "Viewers may only change config and SD logging - request control first"
+        return "Viewers may only change config, SD logging and the GPS start height - request control first"
 
     # The gimbal only moves when armed. A COMMAND carries gimbal targets, so
     # while the drone reports a state below READY_ARMED it is not sent at all.
@@ -153,7 +164,33 @@ def check_outbound(data: bytes, *, is_controller: bool, drone_mode: int | None) 
             return "Config changes are blocked while the vehicle is in flight"
         if kind == "log" and op in (LOG_START, LOG_STOP):
             return "Log start/stop is blocked while the vehicle is in flight (marks are still allowed)"
+        # Moving the height reference mid-flight would jump heightAboveStart
+        # under auto flight.
+        if kind == "gps":
+            return "The GPS start height cannot be reset while the vehicle is in flight"
     return None
+
+
+def passes_estop_latch(data: bytes) -> bool:
+    """True for controller frames that may still go out while an E-STOP is
+    latched. Only BASE_INDICATOR: it cannot move the vehicle, and it lets the
+    base station's LED show the E-STOP."""
+    parsed = parse_frame(data)
+    return parsed is not None and parsed[0] == USB_BASE_INDICATOR
+
+
+def indicator_signature(data: bytes) -> bytes | None:
+    """A BASE_INDICATOR frame's payload minus its sequence byte, else None.
+
+    The controller repeats the indicator four times a second; the server only
+    echoes it to the packet monitors when this signature changes."""
+    parsed = parse_frame(data)
+    if parsed is None or parsed[0] != USB_BASE_INDICATOR:
+        return None
+    payload = bytearray(parsed[1])
+    if len(payload) > INDICATOR_SEQUENCE_OFFSET:
+        payload[INDICATOR_SEQUENCE_OFFSET] = 0
+    return bytes(payload)
 
 
 class RxScanner:

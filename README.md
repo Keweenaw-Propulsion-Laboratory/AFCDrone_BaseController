@@ -10,7 +10,11 @@ The drone connects by USB serial to the computer running the dashboard server. T
 - Live telemetry cards and a complete decoded telemetry table
 - Control-loop and RSSI graphs with selectable time windows
 - Hover readouts with exact values and browser receive timestamps
-- Satellite position map using telemetry latitude and longitude
+- Satellite position map from the drone's GPS record, with the base station marked
+- GPS & RTK panel: drone fix quality, RTK correction age, height above start, base station fix, survey-in and correction broadcast, drone-to-base distance
+- **Set start height** button that makes the drone's current altitude height zero
+- Status LED signals for a GPS base station: drone mode, requested mode and a warning severity, sent four times a second
+- GPS chip in the header showing the drone's fix quality and correction age
 - Target-slot, gimbal, and motor command controls
 - Emergency stop action, available to every connected client
 - Multi-client operation: one controller flies, any number of viewers watch telemetry, use config and SD logging, and can stop the vehicle
@@ -178,6 +182,8 @@ Several people can open the dashboard at once, for example one piloting while an
 | Connect / disconnect the serial port | Yes | No |
 | Config reads and writes | Yes | Yes |
 | SD log start / stop / mark | Yes | Yes |
+| GPS **Set start height** | Yes | Yes |
+| Status LED signal (`BASE_INDICATOR`) | Yes | No |
 | E-STOP | Yes | Yes |
 | Request control | n/a | Yes |
 
@@ -209,11 +215,11 @@ An E-STOP, a control request, or losing control also flashes the tab title, beep
 
 Enforced by the server for every client, and mirrored in the dashboard:
 
-| Vehicle state | Gimbal commands | Motor speed | Config writes / reset | Log start / stop | Log mark | Config reads |
-|---|:-:|:-:|:-:|:-:|:-:|:-:|
-| `SAFE` and setup states | Blocked | Blocked | Allowed | Allowed | Allowed | Allowed |
-| `READY_ARMED` | Allowed | Zero only | Allowed | Allowed | Allowed | Allowed |
-| `MAN_FLIGHT`, `AUTO_FLIGHT` | Allowed | Allowed | **Blocked** | **Blocked** | Allowed | Allowed |
+| Vehicle state | Gimbal commands | Motor speed | Config writes / reset | Log start / stop | Log mark | Config reads | Set start height |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| `SAFE` and setup states | Blocked | Blocked | Allowed | Allowed | Allowed | Allowed | Allowed |
+| `READY_ARMED` | Allowed | Zero only | Allowed | Allowed | Allowed | Allowed | Allowed |
+| `MAN_FLIGHT`, `AUTO_FLIGHT` | Allowed | Allowed | **Blocked** | **Blocked** | Allowed | Allowed | **Blocked** |
 
 A command is refused as a whole frame when the state does not allow it. While merely armed, the dashboard sends every command with zero motor speed. The motor sliders reset to 0 and lock whenever the vehicle is not in flight. If the mode is unknown (no telemetry yet) nothing is blocked. The firmware may still refuse a log start or stop on its own.
 
@@ -232,8 +238,11 @@ The front page displays the latest decoded telemetry, including:
 - acceleration
 - velocity
 - position
-- latitude and longitude
 - comm watchdog
+
+Drone latitude and longitude are no longer part of telemetry; they come from the `DRONE_GPS` record (see [GPS and status LED protocol](#gps-and-status-led-protocol)).
+
+RSSI is shown in dBm. Every link carries it as a positive magnitude (`72` means −72 dBm). The RSSI cards turn amber at −85 dBm and red at −95 dBm. **These thresholds are placeholders** until range testing; they live in `src/protocol.js` (`RSSI_WEAK_DBM`, `RSSI_CRITICAL_DBM`).
 
 The **Comm watchdog** stat in the Latest telemetry panel heading shows the drone's `watchDog` flags: *Fed* (green) when a heartbeat arrived within the last 100 ms, *Starved* (amber) when one has not, and *Tripped* (red) when the watchdog expired while movement was allowed. Hover it for the full explanation. *Tripped* is latched by the firmware and clears only once the dashboard has released its request back to Safe, so the event survives the outage that caused it; the dashboard raises a toast and a terminal line on the latch, not on the mode transition.
 
@@ -259,7 +268,7 @@ The browser retains up to 30 minutes of graph history. This history is local to 
 
 ### Satellite map
 
-The map reads the telemetry `latitude` and `longitude` fields and displays the latest valid position over Esri World Imagery.
+The map shows the drone's position from `DRONE_GPS` over Esri World Imagery, and the base station's surveyed position (from `BASE_STATUS`) as an amber marker. The drone moves only while its record says the fix is valid; a lost fix leaves the last fixed position on the map. Until the drone has a fix, the map centres on the base station.
 
 Map behavior includes:
 
@@ -270,7 +279,23 @@ Map behavior includes:
 - recenter control
 - clear-trail control
 
+- distance from the drone to the base station
+
 A coordinate of `0, 0` is treated as unavailable GPS data.
+
+### GPS & RTK panel
+
+| Card | Shows |
+|---|---|
+| Drone fix | Fix quality, satellites used / in view, HDOP |
+| RTK correction age | Time since the drone's last RTK correction from the base. Amber over 2 s, red over 5 s or never |
+| Height above start | Height relative to the stored start height, and MSL altitude. Amber until a start height is set |
+| Base station fix | The base's own fix, satellites and MSL altitude. A base never has an RTK fix itself, so any valid fix is green |
+| Base RTK | Surveying in (with elapsed time), Broadcasting (rate and last correction sent), Not broadcasting, or Survey-in failed |
+| Drone to base | Distance, and how long since the base last heard the drone |
+| Status LED signal | What the base station's LED is being told, its reasons, and whether this link sends it |
+
+**Set start height** asks for confirmation in the panel (never a browser dialog, which would freeze the heartbeat), then sends `GPS_CONTROL`. The drone answers in its next `DRONE_GPS`; the panel reports success or the refusal reason. It is disabled in flight and while no current GPS record has arrived.
 
 Leaflet and the imagery tiles load directly in the browser. The Python server does not proxy map traffic.
 
@@ -348,9 +373,13 @@ Total frame size:
 | 5 | `CONFIG` | Both | Variable, 3–60 bytes |
 | 6 | `LOG_STATUS` | Drone to dashboard | Exactly 36 bytes |
 | 7 | `LOG_CONTROL` | Dashboard to drone | 8–49 bytes |
+| 8 | `BASE_STATUS` | Base station to dashboard | Exactly 32 bytes, 2 Hz |
+| 9 | `BASE_INDICATOR` | Dashboard to base station | Exactly 8 bytes, 4 Hz and on change |
 | 10 | `HEARTBEAT` | Dashboard to drone | Exactly 8 bytes, every 25 ms |
+| 11 | `DRONE_GPS` | Drone to dashboard | Exactly 32 bytes, 5 Hz |
+| 12 | `GPS_CONTROL` | Dashboard to drone | Exactly 8 bytes |
 
-Values 8 and 9 are unused. `HEARTBEAT` shares its number with the RF message so the same 8 bytes carry the same type id on both links. `LOG_STATUS` and `LOG_CONTROL` are USB only; over the radio they are carried as the RF messages below.
+`HEARTBEAT` shares its number with the RF message so the same 8 bytes carry the same type id on both links. `BASE_STATUS` and `BASE_INDICATOR` belong to the base station itself and are never wrapped in `RADIO_PACKET`. `DRONE_GPS` and `GPS_CONTROL` are byte-for-byte the same as RF `GPS` (17) and `GPS_CONTROL` (18). `LOG_STATUS` and `LOG_CONTROL` are USB only; over the radio they are carried as the RF messages below.
 
 All multibyte fields are little-endian.
 
@@ -505,12 +534,16 @@ The record grew from 54 to 64 bytes at the tail. Every pre-existing field kept i
 | 40 | 2 | `posX` | int16 LE |
 | 42 | 2 | `posY` | int16 LE |
 | 44 | 2 | `posZ` | int16 LE |
-| 46 | 4 | `latitude` | IEEE-754 float32 LE |
-| 50 | 4 | `longitude` | IEEE-754 float32 LE |
+| 46 | 4 | reserved | always `0` (was float32 `latitude`) |
+| 50 | 4 | reserved | always `0` (was float32 `longitude`) |
 | 54 | 1 | `watchDog` | uint8 flag bits, see below |
 | 55 | 9 | reserved | always `0` |
 
 `runTime` wraps after 65,536 seconds, or approximately 18.2 hours.
+
+Offsets 46–53 used to hold float32 latitude and longitude. They never carried a real fix, and float32 is too coarse for RTK (about 0.4 m at 47°), so they are now reserved zeros and drone position comes only from `DRONE_GPS`.
+
+`rssi` is the RSSI magnitude in dBm (`72` = −72 dBm), the same convention as the base station's downlink RSSI.
 
 ### `watchDog` flags
 
@@ -571,6 +604,106 @@ The radio link carries the same information in fixed 8-byte RF messages, forward
 | 14 | `LOG_CONTROL` | Same as USB, but a mark label is limited to 7 characters |
 
 Radio sizes are coarser (KiB, whole minutes, whole GiB) and the dashboard scales them back to the USB shape.
+
+## GPS and status LED protocol
+
+Positions are int32 at 1e‑7 degree (1.1 cm north–south). Altitudes and heights are int32 millimetres. HDOP is uint16 × 100. Millisecond ages are uint16 and saturate at `0xFFFF`, which also means "never". Fix quality is the firmware's `GPS_FixQuality` (the NMEA GGA quality field):
+
+| Value | Name | Dashboard label |
+|---:|---|---|
+| 0 | `NO_FIX` | No fix |
+| 1 | `SPS` | GPS |
+| 2 | `DIFF` | DGPS |
+| 3 | `PPS` | PPS |
+| 4 | `RTK_INT` | RTK fixed |
+| 5 | `RTK_FLOAT` | RTK float |
+
+### `BASE_STATUS` (type 8, base station to dashboard, 32 bytes, 2 Hz)
+
+| Offset | Size | Field | Encoding |
+|---:|---:|---|---|
+| 0 | 4 | `latitude` | int32, 1e‑7 deg |
+| 4 | 4 | `longitude` | int32, 1e‑7 deg |
+| 8 | 4 | `altitudeMsl` | int32, mm |
+| 12 | 2 | `hdop` | uint16, ×100 |
+| 14 | 1 | `fixQuality` | `GPS_FixQuality` |
+| 15 | 1 | `satsUsed` | uint8 |
+| 16 | 1 | `satsInView` | uint8 |
+| 17 | 1 | `rtkState` | 0 not broadcasting, 1 surveying in, 2 broadcasting corrections, 3 survey-in failed |
+| 18 | 2 | `correctionBytesPerSec` | uint16, RTCM sent to the drone |
+| 20 | 2 | `correctionAgeMs` | uint16, since the last RTCM went out |
+| 22 | 2 | `droneRxAgeMs` | uint16, since the last RF packet from the drone |
+| 24 | 4 | `gpsTimeMs` | uint32, UTC time of day |
+| 28 | 1 | `flags` | bit 0 GNSS module present, bit 1 position valid |
+| 29 | 2 | `surveyInSeconds` | uint16, elapsed survey-in time (held once complete) |
+| 31 | 1 | reserved | `0` |
+
+### `BASE_INDICATOR` (type 9, dashboard to base station, 8 bytes)
+
+The dashboard sends signals; the base firmware owns the LED colours and patterns.
+
+| Offset | Size | Field | Encoding |
+|---:|---:|---|---|
+| 0 | 1 | `droneMode` | reported `Drone::States`; `0xFE` = unknown or no telemetry |
+| 1 | 1 | `requestedMode` | `Drone::States` the heartbeat is asserting |
+| 2 | 1 | `severity` | 0 OK, 1 warning, 2 critical |
+| 3 | 2 | `reasons` | uint16 bitfield, below |
+| 5 | 1 | `dashFlags` | bit 0 controller present, bit 1 SD logging active |
+| 6 | 1 | `sequence` | increments on every send |
+| 7 | 1 | reserved | `0` |
+
+| Bit | Reason | Severity |
+|---:|---|---|
+| 0 | Battery low (≤ 40%) | Warning |
+| 1 | Battery critical (≤ 20%) | Critical |
+| 2 | RSSI weak (worst of uplink and downlink) | Warning |
+| 3 | RSSI critical | Critical |
+| 4 | Telemetry stale (none for 2 s, or none yet) | Critical |
+| 5 | Comm watchdog tripped | Critical |
+| 6 | E-STOP (held 5 s) | Critical |
+| 7–15 | Free | — |
+
+`severity` is the worst set reason. Rules:
+
+- Only the controller sends it, on the same unthrottled worker tick as the heartbeat, at 4 Hz and immediately on any change.
+- Only in relay mode, and only after the base station has sent a `BASE_STATUS`. An older relay therefore never receives an unknown frame type.
+- The server's E-STOP backstop still forwards it, so the LED can show the stop.
+- The server echoes it to the packet monitors only when its content (everything but `sequence`) changes.
+- The base should show a "no dashboard" pattern after 2 s without one.
+
+### `DRONE_GPS` (type 11 / RF 17, drone to dashboard, 32 bytes, 5 Hz)
+
+| Offset | Size | Field | Encoding |
+|---:|---:|---|---|
+| 0 | 4 | `latitude` | int32, 1e‑7 deg |
+| 4 | 4 | `longitude` | int32, 1e‑7 deg |
+| 8 | 4 | `altitudeMsl` | int32, mm |
+| 12 | 4 | `heightAboveStart` | int32, mm |
+| 16 | 2 | `hdop` | uint16, ×100 |
+| 18 | 2 | `correctionAgeMs` | uint16, since the last RTK correction from the base |
+| 20 | 1 | `fixQuality` | `GPS_FixQuality` |
+| 21 | 1 | `satsUsed` | uint8 |
+| 22 | 1 | `satsInView` | uint8 |
+| 23 | 1 | `flags` | bit 0 fix valid, bit 1 start height set |
+| 24 | 1 | `controlCount` | increments for every handled `GPS_CONTROL`, whatever the result |
+| 25 | 1 | `controlResult` | 0 OK, 1 refused in flight, 2 no valid fix, 3 unknown action |
+| 26 | 4 | `gpsTimeMs` | uint32, UTC time of day |
+| 30 | 2 | reserved | `0` |
+
+### `GPS_CONTROL` (type 12 / RF 18, dashboard to drone, 8 bytes)
+
+Byte 0 is the action: `1` sets the start height to the current MSL altitude. Bytes 1–7 are `0`. Refused in `MAN_FLIGHT` / `AUTO_FLIGHT` by the server and the dashboard; viewers may send it.
+
+### RF message sizes
+
+`RADIO_PACKET` is `[direction][packetNum][rfType][message][rssi?]` with no length byte, so both ends share a size table:
+
+| RF type | Size |
+|---|---:|
+| 17 `GPS` | 32 |
+| every other known type (0–16, 18) | 8 |
+
+One byte after the message is the RSSI magnitude. An RF type missing from the table keeps the original rule (11 or 12 bytes is an 8-byte message) and is otherwise shown raw. The maximum message is 60 bytes (64-byte USB payload minus 4 envelope bytes), which is also one RFM69 packet. RTCM corrections are not forwarded to the dashboard.
 
 ## WebSocket protocol
 
@@ -667,6 +800,10 @@ The tests cover:
 - CRC rejection and stream recovery
 - protocol-version rejection
 - server frame rules: viewer scope, flight-state gating, motors only in flight, shared packet numbering, CRC, and drone-mode tracking
+- `BASE_STATUS`, `BASE_INDICATOR`, `DRONE_GPS` and `GPS_CONTROL` offsets and fixed-point scales
+- the warning summary and RSSI levels behind the status LED signal
+- size-aware `RADIO_PACKET` decoding, including the 32-byte RF `GPS` message
+- `BASE_INDICATOR` controller-only, its E-STOP exemption and echo de-duplication; `GPS_CONTROL` flight gating
 
 ## Linux serial permissions
 
@@ -718,7 +855,7 @@ Another client holds control. Use **Take control** in the header; the pilot can 
 
 ### The server says a frame was refused
 
-Check the message: viewers may only send config and SD-log frames, commands are refused in `SAFE`, motors only run in flight, and config writes and log start/stop are blocked in flight. Third-party WebSocket clients must send exactly one valid frame per message.
+Check the message: viewers may only send config, SD-log and GPS start-height frames, commands are refused in `SAFE`, motors only run in flight, and config writes, log start/stop and start-height resets are blocked in flight. Third-party WebSocket clients must send exactly one valid frame per message.
 
 ## Security notes
 

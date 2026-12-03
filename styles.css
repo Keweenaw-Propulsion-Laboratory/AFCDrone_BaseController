@@ -220,6 +220,9 @@ button.full-width { width: 100%; margin-top: 16px; }
 .metric-card[data-tone="warning"] strong { color: var(--warning); }
 .metric-card[data-tone="danger"] strong { color: var(--danger); }
 .log-panel.stale .metric-grid { opacity: .5; }
+.gps-panel.stale .metric-grid { opacity: .5; }
+.gps-confirm { display: inline-flex; align-items: center; gap: 8px; padding: 4px 8px; border: 1px solid rgba(255, 190, 85, .6); border-radius: 8px; }
+.gps-confirm[hidden] { display: none; }
 .log-mark-field input { width: 190px; }
 .visually-hidden {
   position: absolute;
