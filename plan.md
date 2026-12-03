@@ -1,6 +1,6 @@
 # Plan: base-station GPS, status LED, and drone GPS
 
-Status: dashboard side implemented and tested (uncommitted); firmware not started. See
+Status: dashboard side implemented, tested, and pushed (`80a246c` on `feat/stm_base_station`); firmware not started. See
 [Progress](#progress-dashboard-this-repo) and the [Firmware checklist](#firmware-checklist).
 Covers the dashboard (this repo) and the matching firmware contract for the STM base
 station and the drone.
@@ -207,7 +207,7 @@ mode would still need `DRONE_GPS`. One source keeps both links identical.
 
 ## Progress: dashboard (this repo)
 
-Implemented on `feat/stm_base_station`, not yet committed. All tests pass
+Implemented on `feat/stm_base_station`, committed and pushed as `80a246c`. All tests pass
 (`node tests/protocol.test.mjs`, `python -m unittest tests.test_framing`).
 
 - [x] `src/protocol.js`: USB types 8, 9, 11, 12; RF types 15–18 named
@@ -241,7 +241,7 @@ Implemented on `feat/stm_base_station`, not yet committed. All tests pass
 
 Still to do:
 
-- [ ] Commit (waiting for your go-ahead)
+- [x] Commit and push (`80a246c`)
 - [ ] Test against the real STM base station and drone once their firmware has the items below
 - [ ] Replace the RSSI placeholders (−85 / −95 dBm) after range testing
 - [ ] Decide whether drone `rssi` should remain uint8 in `TELEMETRY` and uint16 in RF `STATUS2`
