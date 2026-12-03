@@ -130,9 +130,9 @@
             <small id="metric-loop-max">Max -- us</small>
           </article>
           <article class="metric-card">
-            <span class="metric-label">RSSI</span>
+            <span class="metric-label">Uplink RSSI</span>
             <strong id="metric-rssi">--</strong>
-            <small>Drone's self-reported uplink</small>
+            <small>Drone's self-reported reading</small>
           </article>
           <article class="metric-card">
             <span class="metric-label">Downlink RSSI</span>
@@ -198,7 +198,7 @@
             <div class="panel-heading chart-heading">
               <div>
                 <h2>Radio signal</h2>
-                <p>Recent RSSI history</p>
+                <p>Recent uplink and downlink RSSI history</p>
               </div>
               <div class="chart-heading-controls">
                 <span class="subtle">Last telemetry: <span id="last-telemetry-age">Never</span></span>
@@ -216,7 +216,8 @@
               </div>
             </div>
             <div class="chart-readout" aria-live="polite">
-              <span><span class="legend-dot accent"></span>RSSI <strong id="rssi-chart-latest">--</strong></span>
+              <span><span class="legend-dot accent"></span>Uplink (TX) <strong id="rssi-chart-latest">--</strong></span>
+              <span><span class="legend-dot alt"></span>Downlink (RX) <strong id="downlink-rssi-chart-latest">--</strong></span>
             </div>
             <div class="chart-wrap">
               <canvas id="rssi-chart" class="chart" aria-label="RSSI history"></canvas>

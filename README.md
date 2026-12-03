@@ -8,7 +8,7 @@ The drone connects by USB serial to the computer running the dashboard server. T
 
 - Server-side USB serial connection for Windows, Linux, and macOS
 - Live telemetry cards and a complete decoded telemetry table
-- Control-loop and RSSI graphs with selectable time windows
+- Control-loop and uplink/downlink RSSI graphs with selectable time windows
 - Hover readouts with exact values and browser receive timestamps
 - Satellite position map using telemetry latitude and longitude
 - Target-slot, gimbal, and motor command controls
@@ -240,7 +240,7 @@ The front page displays the latest decoded telemetry, including:
 
 - loop timing
 - runtime
-- RSSI
+- uplink and downlink RSSI in dBm, colored by strength: green at -65 or stronger, amber down to -80, red below that (downlink needs a base-station relay)
 - current mode
 - gimbal position and servo setpoints
 - motor setpoints
@@ -259,7 +259,7 @@ The **Comm watchdog** stat in the Latest telemetry panel heading shows the drone
 The dashboard includes live graphs for:
 
 - average and maximum control-loop time
-- RSSI
+- uplink (TX, ground to drone) and downlink (RX, drone to ground) RSSI, in dBm, on a fixed 0 to -100 dBm axis
 
 Available time windows are:
 
@@ -502,7 +502,7 @@ The record grew from 54 to 64 bytes at the tail. Every pre-existing field kept i
 | 0 | 2 | `loopTimeAvg` | uint16 LE, microseconds |
 | 2 | 2 | `loopTimeMax` | uint16 LE, microseconds |
 | 4 | 2 | `runTime` | uint16 LE, seconds since boot |
-| 6 | 1 | `rssi` | uint8 |
+| 6 | 1 | `rssi` | int8, dBm (uplink); 0 = nothing received |
 | 7 | 1 | `currentMode` | uint8 |
 | 8 | 2 | `gimbalPitch` | int16 LE |
 | 10 | 2 | `gimbalYaw` | int16 LE |

@@ -523,7 +523,8 @@ const RADIO_STATUS_SCHEMAS = {
       { key: 'motor1Set', type: 'uint16' },
       { key: 'motor2Set', type: 'uint16' },
       { key: 'voltage', type: 'uint16' },
-      { key: 'rssi', type: 'uint16' },
+      // Signed dBm; the firmware's struct declares it uint16.
+      { key: 'rssi', type: 'int16' },
     ],
   },
   // Quaternion components are Q15 fixed-point (already normalized to
@@ -752,7 +753,7 @@ export const PACKET_SCHEMAS = [
       { key: 'loopTimeAvg', label: 'Average loop time', type: 'uint16', unit: 'us', group: 'Timing' },
       { key: 'loopTimeMax', label: 'Maximum loop time', type: 'uint16', unit: 'us', group: 'Timing' },
       { key: 'runTime', label: 'Runtime', type: 'uint16', unit: 's', group: 'Timing' },
-      { key: 'rssi', label: 'RSSI', type: 'uint8', unit: 'Dbm', group: 'Radio' },
+      { key: 'rssi', label: 'Uplink RSSI', type: 'int8', unit: 'dBm', group: 'Radio' },
       { key: 'currentMode', label: 'Current mode', type: 'uint8', unit: '', group: 'Status' },
 
       { key: 'gimbalPitch', label: 'Gimbal pitch', type: 'int16', unit: '', group: 'Gimbal' },

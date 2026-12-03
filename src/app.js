@@ -108,6 +108,11 @@ const state = {
   relayTelemetry: {},
   // LOG_STATUS0-2 from the radio, folded into the USB LOG_STATUS shape.
   relayLogStatus: {},
+  // Link-mode inference for when the identify handshake gets no reply; see
+  // inferLinkModeFromTraffic().
+  sawDirectFrames: false,
+  firstRadioPacketAt: null,
+  radioPacketsSeen: 0,
   pendingIdentifyResolve: null,
   pendingRadioConfigResolve: null,
   // The Drone::States asserted in every heartbeat. The firmware acts on this
@@ -162,6 +167,7 @@ const state = {
     loopTimeAvg: [],
     loopTimeMax: [],
     rssi: [],
+    downlinkRssi: [],
   },
 };
 
@@ -171,6 +177,15 @@ const configSchema = getSchemaById(USB_MESSAGE_TYPES.CONFIG);
 const heartbeatSchema = getSchemaById(USB_MESSAGE_TYPES.HEARTBEAT);
 
 const TELEMETRY_STALE_MS = 2000;
+// Signal color bands in dBm: at or above GOOD is green, at or above WEAK is
+// amber, anything lower is red.
+const RSSI_GOOD_DBM = -65;
+const RSSI_WEAK_DBM = -80;
+// The signal graph's fixed vertical axis, so its traces compare at a glance.
+const RSSI_CHART_RANGE = { min: -100, max: 0 };
+// Downlink readings arrive with every radio packet; chart them at the
+// telemetry cadence.
+const DOWNLINK_SAMPLE_MS = 100;
 // LOG_STATUS arrives once a second, so a few missed ones means it has stopped.
 const LOG_STATUS_STALE_MS = 3500;
 const LOG_COMMAND_TIMEOUT_MS = 3000;
@@ -208,6 +223,26 @@ let orientationModule = null;
 function setText(id, value) {
   const element = document.getElementById(id);
   if (element) element.textContent = value;
+}
+
+// --- Radio signal strength -------------------------------------------------
+// A real reading is negative; 0 means nothing has been received yet.
+function signalDbm(value) {
+  return Number.isFinite(value) && value < 0 ? value : undefined;
+}
+
+function signalTone(dbm) {
+  if (dbm === undefined) return '';
+  if (dbm >= RSSI_GOOD_DBM) return 'ok';
+  return dbm >= RSSI_WEAK_DBM ? 'warning' : 'danger';
+}
+
+// Updates a signal readout's text and the color of its enclosing element.
+function setSignalReadout(id, dbm) {
+  const element = document.getElementById(id);
+  if (!element) return;
+  element.textContent = dbm === undefined ? '--' : `${dbm} dBm`;
+  element.parentElement.dataset.tone = signalTone(dbm);
 }
 
 // --- Out-of-focus alerts ---------------------------------------------------
@@ -493,7 +528,8 @@ function updateLinkModeDisplay() {
   } else {
     el.textContent = 'Link: Not connected';
     el.className = 'link-mode-badge';
-    setText('metric-downlink-rssi', '--');
+    setSignalReadout('metric-rssi', undefined);
+    setSignalReadout('metric-downlink-rssi', undefined);
   }
 }
 
@@ -504,6 +540,7 @@ function resetLinkMode() {
   state.pendingRadioConfigResolve = null;
   state.relayTelemetry = {};
   state.relayLogStatus = {};
+  resetLinkModeEvidence();
   // A different link may lead to a different drone; never show the old one's log.
   state.lastLogStatus = null;
   state.lastLogStatusAt = null;
@@ -559,6 +596,7 @@ async function runIdentifyHandshake() {
   const generation = ++identifyGeneration;
   state.linkMode = null;
   state.linkModeKnown = false;
+  resetLinkModeEvidence();
   state.lastLoggedHeartbeatRequest = undefined;
   updateLinkModeDisplay();
 
@@ -583,6 +621,45 @@ async function runIdentifyHandshake() {
   }
   updateLinkModeDisplay();
   link.announceLinkMode(state.linkMode, state.linkModeKnown);
+}
+
+// A missed identify reply used to leave a relay link marked "direct": radio
+// telemetry still showed, because envelopes decode either way, but log
+// control, config and commands went out as direct-USB frames the base station
+// drops. So the traffic itself settles it. A drone on USB sends TELEMETRY at
+// 10 Hz and LOG_STATUS at 1 Hz, and may also mirror its radio traffic as
+// RADIO_PACKET (usbRelayEnabled). A base station never sends the first two.
+// So relay is inferred only from radio envelopes flowing for a full second
+// with no direct-only frame among them.
+const RELAY_INFER_WINDOW_MS = 1000;
+const RELAY_INFER_MIN_PACKETS = 10;
+
+function resetLinkModeEvidence() {
+  state.sawDirectFrames = false;
+  state.firstRadioPacketAt = null;
+  state.radioPacketsSeen = 0;
+}
+
+function inferLinkModeFromTraffic(type) {
+  if (state.linkModeKnown || !state.connected) return;
+  if (type === USB_MESSAGE_TYPES.TELEMETRY || type === USB_MESSAGE_TYPES.LOG_STATUS) {
+    state.sawDirectFrames = true;
+    return;
+  }
+  if (type !== USB_MESSAGE_TYPES.RADIO_PACKET || state.sawDirectFrames) return;
+
+  const now = performance.now();
+  state.firstRadioPacketAt ??= now;
+  state.radioPacketsSeen += 1;
+  if (state.radioPacketsSeen < RELAY_INFER_MIN_PACKETS ||
+      now - state.firstRadioPacketAt < RELAY_INFER_WINDOW_MS) return;
+
+  ++identifyGeneration; // A handshake still in flight must not overwrite this
+  state.linkMode = 'relay';
+  state.linkModeKnown = true;
+  updateLinkModeDisplay();
+  link.announceLinkMode(state.linkMode, state.linkModeKnown);
+  appendTerminal('Base station relay detected from its radio traffic (no identify reply)', 'system');
 }
 
 function setBridgeStatus(connected) {
@@ -733,7 +810,7 @@ function formatHoverTime(timestamp) {
   return `${hours12}:${minutes}:${seconds}.${milliseconds} ${period}`;
 }
 
-function drawTimeChart(canvas, seriesDefinitions, unit = '') {
+function drawTimeChart(canvas, seriesDefinitions, unit = '', fixedRange = null) {
   if (!canvas) return;
 
   const rect = canvas.getBoundingClientRect();
@@ -792,7 +869,9 @@ function drawTimeChart(canvas, seriesDefinitions, unit = '') {
     canvas._chartMeta = null;
     return;
   }
-  if (maximum === minimum) {
+  if (fixedRange) {
+    ({ min: minimum, max: maximum } = fixedRange);
+  } else if (maximum === minimum) {
     const padding = Math.max(1, Math.abs(maximum) * 0.05);
     minimum -= padding;
     maximum += padding;
@@ -802,7 +881,11 @@ function drawTimeChart(canvas, seriesDefinitions, unit = '') {
     maximum += padding;
   }
 
-  const yForValue = (value) => plot.bottom - ((value - minimum) / (maximum - minimum)) * plotHeight;
+  // Readings beyond a fixed range are pinned to the edge of the plot.
+  const yForValue = (value) => {
+    const clamped = Math.min(maximum, Math.max(minimum, value));
+    return plot.bottom - ((clamped - minimum) / (maximum - minimum)) * plotHeight;
+  };
   const xForTime = (timestamp) => plot.left + ((timestamp - startTime) / state.chartWindowMs) * plotWidth;
 
   ctx.strokeStyle = border;
@@ -972,8 +1055,9 @@ function renderCharts() {
     { key: 'loopTimeMax', label: 'Maximum', colorVariable: '--warning' },
   ], 'us');
   drawTimeChart($('#rssi-chart'), [
-    { key: 'rssi', label: 'RSSI', colorVariable: '--accent' },
-  ]);
+    { key: 'rssi', label: 'Uplink (TX)', colorVariable: '--accent' },
+    { key: 'downlinkRssi', label: 'Downlink (RX)', colorVariable: '--series-alt' },
+  ], 'dBm', RSSI_CHART_RANGE);
 }
 
 function setMapStatus(message, tone = '') {
@@ -1194,7 +1278,8 @@ function updateTelemetry(decoded) {
 
   setText('metric-loop-avg', `${decoded.loopTimeAvg ?? '--'} us`);
   setText('metric-loop-max', `Max ${decoded.loopTimeMax ?? '--'} us`);
-  setText('metric-rssi', decoded.rssi ?? '--');
+  const uplinkDbm = signalDbm(decoded.rssi);
+  setSignalReadout('metric-rssi', uplinkDbm);
   setText('metric-mode', formatDroneState(decoded.currentMode));
   setText('metric-runtime', formatRuntime(decoded.runTime));
   setText('metric-voltage', formatVoltage(Number(decoded.voltage)));
@@ -1205,7 +1290,7 @@ function updateTelemetry(decoded) {
   setText('metric-gimbal', `${decoded.gimbalPitch ?? '--'} / ${decoded.gimbalYaw ?? '--'}`);
   setText('loop-chart-latest-avg', formatChartValue(Number(decoded.loopTimeAvg), 'us'));
   setText('loop-chart-latest-max', formatChartValue(Number(decoded.loopTimeMax), 'us'));
-  setText('rssi-chart-latest', formatChartValue(Number(decoded.rssi)));
+  setSignalReadout('rssi-chart-latest', uplinkDbm);
   updateTelemetryMap(decoded);
   updateOrientationView(decoded);
 
@@ -1228,7 +1313,7 @@ function updateTelemetry(decoded) {
 
   addHistory('loopTimeAvg', decoded.loopTimeAvg, chartTimestamp);
   addHistory('loopTimeMax', decoded.loopTimeMax, chartTimestamp);
-  addHistory('rssi', decoded.rssi, chartTimestamp);
+  addHistory('rssi', uplinkDbm, chartTimestamp);
   renderCharts();
 }
 
@@ -1825,6 +1910,7 @@ function handlePacket(packet) {
   state.packetTimes.push(performance.now());
 
   const { effectiveType, schema } = resolvePacketSchema(packet);
+  inferLinkModeFromTraffic(effectiveType);
   let decoded = null;
   let decodeError = '';
 
@@ -1869,11 +1955,26 @@ function handleRawPacket(payload) {
   state.pendingIdentifyResolve = null;
 }
 
+// The base station sends the downlink reading as a positive magnitude.
+function updateDownlinkSignal(magnitude) {
+  const dbm = signalDbm(-magnitude);
+  setSignalReadout('metric-downlink-rssi', dbm);
+  setSignalReadout('downlink-rssi-chart-latest', dbm);
+
+  const now = Date.now();
+  const lastSample = state.history.downlinkRssi.at(-1);
+  if (!lastSample || now - lastSample.timestamp >= DOWNLINK_SAMPLE_MS) {
+    addHistory('downlinkRssi', dbm, now);
+  }
+}
+
 function handleRadioPacket(decoded) {
   const { radioMessageType, decodedMessage, direction, rssi } = decoded;
   if (direction !== 'received') return; // ignore the relay's own sent-confirmation mirrors
 
-  if (rssi !== null) setText('metric-downlink-rssi', String(rssi));
+  // Only a relay's reading is the downlink. A drone on USB mirrors its own
+  // radio traffic, where this byte is not the base station's measurement.
+  if (state.linkMode === 'relay' && rssi !== null) updateDownlinkSignal(rssi);
 
   if (radioMessageType >= RADIO_MESSAGE_TYPES.STATUS0 && radioMessageType <= RADIO_MESSAGE_TYPES.STATUS6) {
     applyRadioStatusToTelemetry(state.relayTelemetry, radioMessageType, decodedMessage);
@@ -2652,7 +2753,7 @@ function generateDemoTelemetry() {
     loopTimeAvg: Math.round(920 + Math.sin(t * 1.7) * 35),
     loopTimeMax: Math.round(1320 + Math.sin(t * 0.8) * 95),
     runTime: Math.floor(t) & 0xffff,
-    rssi: Math.round(72 + Math.sin(t * 0.4) * 7),
+    rssi: Math.round(-72 + Math.sin(t * 0.4) * 12),
     currentMode: advanceDemoMode(),
     // The simulated drone is always being fed, and never trips.
     watchDog: { fed: true, tripped: false },
