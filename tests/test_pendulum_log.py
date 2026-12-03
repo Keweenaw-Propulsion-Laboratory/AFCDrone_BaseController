@@ -19,9 +19,9 @@ class PendulumLogTests(unittest.TestCase):
             rx.on_frame = log.on_frame
             log.start()
             sync = p.TIMESYNC.pack(300, 1_000_000, 4_000_000_000, 1_002_000, 43, 812, 60)
-            mag = p.PASS.pack(5, 2_000_500, 2_000_000, 2_001_000, 2_000_480, -12000, 30, 9, 210)
+            mag = p.PASS.pack(5, 2_000_500, 2_000_000, 2_001_000, 1_000, 36, 2)
             # Split mid-frame to exercise reassembly
-            stream = build(p.BASE_TIMESYNC, sync) + build(p.BASE_MAG_PASS, mag) + build(1, b"MAG 1 uT")
+            stream = build(p.BASE_TIMESYNC, sync) + build(p.BASE_MAG_PASS, mag) + build(1, b"HALL magnet away")
             rx.feed(stream[:10]); rx.feed(stream[10:])
             log.stop()
 
@@ -32,14 +32,25 @@ class PendulumLogTests(unittest.TestCase):
             self.assertEqual(rows[0]["prevTxMinusRxUs"], "812")
             rows = list(csv.DictReader(open(files["passes.csv"])))
             self.assertEqual(rows[0]["centroidUs"], "2000500")
-            self.assertEqual(rows[0]["peakRaw"], "-12000")
+            self.assertEqual(rows[0]["presentUs"], "1000")
+            self.assertEqual(rows[0]["maxLatencyUs"], "36")
+            self.assertEqual(rows[0]["edges"], "2")
             rows = list(csv.DictReader(open(files["text.csv"])))
-            self.assertEqual(rows[0]["text"], "MAG 1 uT")
+            self.assertEqual(rows[0]["text"], "HALL magnet away")
+
+    def test_old_tmag_pass_frames_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = p.PendulumLog(Path(tmp))
+            log.start()
+            log.on_frame(p.BASE_MAG_PASS, bytes(26))
+            log.stop()
+            self.assertEqual(log.counts[p.BASE_MAG_PASS], 0)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_nothing_written_before_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = p.PendulumLog(Path(tmp) / "x")
-            log.on_frame(p.BASE_MAG_PASS, bytes(26))
+            log.on_frame(p.BASE_MAG_PASS, bytes(21))
             self.assertFalse((Path(tmp) / "x").exists())
 
 

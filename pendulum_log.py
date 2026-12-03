@@ -4,10 +4,11 @@ The base-station relay (AFCDrone_BaseStation) reports two kinds of event of
 its own, both timed by the Uno's micros():
 
   BASE_TIMESYNC (20)  one completed clock-sync exchange with the drone
-  BASE_MAG_PASS (21)  one pass of the drone's magnet over the TMAG5273
+  BASE_MAG_PASS (21)  one pass of the drone's magnet over the Thrifty Hall
+                      Effect sensor
 
 This writes each kind to its own CSV, plus every DEBUG_TEXT line (sensor
-setup, range, live field) to a third, so a test run leaves:
+setup, live sensor state) to a third, so a test run leaves:
 
   <dir>/pendulum_<stamp>_timesync.csv
   <dir>/pendulum_<stamp>_passes.csv
@@ -35,12 +36,14 @@ BASE_TIMESYNC = 20
 BASE_MAG_PASS = 21
 
 TIMESYNC = struct.Struct("<HIIIBHB")
-PASS = struct.Struct("<HIIIIhhHH")
-assert TIMESYNC.size == 18 and PASS.size == 26
+# 21 bytes since the Thrifty Hall Effect switch replaced the TMAG5273; the
+# old 26-byte frames are not logged.
+PASS = struct.Struct("<HIIIIHB")
+assert TIMESYNC.size == 18 and PASS.size == 21
 
 TIMESYNC_FIELDS = ["seq", "t1Us", "t2Us", "t4Us", "prevSeq", "prevTxMinusRxUs", "rssi"]
-PASS_FIELDS = ["index", "centroidUs", "startUs", "endUs", "peakUs",
-               "peakRaw", "baselineRaw", "samples", "maxGapUs"]
+PASS_FIELDS = ["index", "centroidUs", "startUs", "endUs", "presentUs",
+               "maxLatencyUs", "edges"]
 
 
 class PendulumLog:
